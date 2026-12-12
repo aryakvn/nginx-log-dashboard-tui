@@ -1,0 +1,50 @@
+name: release
+
+# Push a tag like v1.2.3 to build all binaries and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - run: go test ./...
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ github.ref_name }}
+        run: |
+          # collector + loggen run on any Unix. The dashboard's raw-TTY code hardcodes
+          # Linux generic ioctl numbers/termios layout, so it ships only where those hold.
+          targets="linux/386 linux/amd64 linux/arm linux/arm64 linux/loong64 linux/riscv64 linux/s390x
+                   linux/mips linux/mipsle linux/mips64 linux/mips64le linux/ppc64 linux/ppc64le
+                   darwin/amd64 darwin/arm64 freebsd/amd64 freebsd/arm64
+                   netbsd/amd64 netbsd/arm64 openbsd/amd64 openbsd/arm64"
+          dashboard="linux/386 linux/amd64 linux/arm linux/arm64 linux/loong64 linux/riscv64 linux/s390x"
+          mkdir dist
+          for t in $targets; do
+            name="nginx-log-analytics_${VERSION}_${t%/*}_${t#*/}"
+            bins="collector loggen"
+            case " $dashboard " in *" $t "*) bins="$bins dashboard";; esac
+            for b in $bins; do
+              GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags "-s -w" -o "build/$name/$b" ./cmd/$b
+            done
+            cp README.md .env.example "build/$name/"
+            tar -C build -czf "dist/$name.tar.gz" "$name"
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/* --generate-notes
