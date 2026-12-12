@@ -1,22 +1,76 @@
-# nginx-log-analytics
+<p align="center">
+  <img src="docs/banner.png" alt="nginx-log-analytics" width="420">
+</p>
 
-Self-hosted, **fully offline** nginx access-log analytics:
+<h1 align="center">nginx-log-analytics</h1>
 
-- a **collector** that receives nginx `access_log` events — either over **UDP**
-  (syslog-style packets) or by tailing **read-only mounted log files** with a
-  rotation-aware watcher — and stores them in **ClickHouse**;
-- a terminal-UI **dashboard** (TUI) with views, top sources, countries,
-  hour-of-day heatmaps, latency percentiles, load, errors and more;
-- an **offline GeoIP** resolver (MaxMind GeoLite2 `.mmdb`, parsed by a
-  dependency-free reader) so `client_ip → country` works with **no internet
-  access at runtime**;
-- a **loggen** traffic generator so you can validate the whole pipeline
-  without nginx.
+<p align="center">
+  Self-hosted, fully offline nginx access-log analytics — ClickHouse storage and a terminal dashboard.
+</p>
 
-Everything is written in Go using **only the standard library** (the ClickHouse
-client talks to the built-in HTTP interface on port 8123). That means
-`docker build` downloads **no Go modules** — perfect for building locally and
-deploying to an air-gapped server.
+<p align="center">
+  <img src="https://img.shields.io/badge/go-1.22-00ADD8?logo=go&logoColor=white" alt="Go 1.22">
+  <img src="https://img.shields.io/badge/dependencies-0-brightgreen" alt="Zero dependencies">
+  <img src="https://img.shields.io/badge/storage-ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse">
+  <img src="https://img.shields.io/badge/runs-air--gapped-informational" alt="Runs air-gapped">
+</p>
+
+---
+
+## Features
+
+- **Two ingestion modes:** UDP syslog straight from nginx (fire-and-forget, zero
+  hot-path latency), or a rotation-aware tailer for read-only mounted log files.
+- **Terminal dashboard:** one scrollable page with traffic histograms, status/country
+  breakdowns, latency percentiles, top IPs and paths, errors and load.
+- **CDN-aware:** stores the real visitor IP from `X-Forwarded-For` *and* the CDN
+  edge address, so countries and top-IP panels reflect real visitors.
+- **GeoIP built in:** a dependency-free `.mmdb` reader. The database is downloaded
+  automatically on first start, or you can install it by hand when offline.
+- **Zero dependencies:** pure Go standard library, so `docker build` downloads no
+  modules. Build on one machine and ship the image to air-gapped servers.
+- **Robust collector:** batching, retries, a bounded re-queue during ClickHouse
+  outages and a clean drain on shutdown. Bad lines are counted and skipped, never fatal.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Configuring nginx](#configuring-nginx)
+- [Ingestion modes](#ingestion-modes)
+- [GeoIP](#geoip)
+- [Dashboard](#dashboard)
+- [Configuration](#configuration)
+- [Data model & queries](#data-model--queries)
+- [Offline deployment](#offline-deployment)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+
+## Quick start
+
+```bash
+cp .env.example .env              # set CLICKHOUSE_PASSWORD at minimum
+docker compose --profile udp build
+docker compose --profile udp up -d
+```
+
+Point nginx at the collector ([Configuring nginx](#configuring-nginx)), then open the dashboard:
+
+```bash
+docker compose --profile udp run --rm dashboard
+```
+
+> Pick **one** profile, `udp` or `file`, and use it for every command. All image
+> services are profiled, so a bare `docker compose build` builds nothing. The
+> dashboard needs `run`, not `up`, because it is interactive.
+
+No nginx yet? Generate synthetic traffic:
+
+```bash
+docker compose --profile udp exec collector-udp loggen \
+    -mode udp -target 127.0.0.1:5140 -syslog -rate 500 -duration 60s
+```
+
+## How it works
 
 ```
               ┌───────────────┐  UDP :5140 (syslog)   ┌──────────────────┐
@@ -32,107 +86,57 @@ deploying to an air-gapped server.
                                                       └──────────────────┘
 ```
 
-## Repository layout
+A single image holds three binaries: `collector` (the entrypoint), `dashboard` and
+`loggen`. ClickHouse binds `8123` to `127.0.0.1` only, so the database is never
+exposed to the network.
 
-```
-.
-├── docker-compose.yml          # clickhouse + collector(udp|file) + dashboard
-├── Dockerfile                  # multi-stage, zero module downloads
-├── .env.example                # configuration template
-├── nginx/nginx-log-format.conf # the "all-rounder" nginx log_format (ready to include)
-├── clickhouse/init/01-schema.sql  # applied on first start of the DB container
-├── deploy/logrotate-nginx-json    # ready logrotate policy (file mode)
-├── cmd/
-│   ├── collector/              # UDP + file ingestion, batching, retries, offsets
-│   ├── dashboard/              # terminal UI
-│   └── loggen/                 # test traffic generator
-└── internal/
-    ├── nginxlog/               # JSON log parser, XFF/CDN client-IP resolution
-    ├── mmdb/                   # offline GeoIP (.mmdb) reader, pure stdlib
-    └── chclient/               # ClickHouse HTTP client (JSONEachRow batches)
-```
-
----
-
-## 1. Quickstart
-
-```bash
-# 1. build the images (offline-safe; needs only the two base images)
-docker compose build
-
-# 2. configure
-cp .env.example .env
-vi .env            # set CLICKHOUSE_PASSWORD at minimum
-
-# 3. choose ONE ingestion mode and start
-docker compose --profile udp  up -d     # UDP mode
-#   or
-docker compose --profile file up -d     # file-watcher mode
-
-# 4. point nginx at it (see section 3), then open the dashboard:
-docker compose --profile udp run --rm dashboard
-```
-
-Dashboard keys: `↑/↓` `j/k` or mouse wheel scroll · `PgUp/PgDn` `space/b` page ·
-`g/G` top/end · `←/→` or `1-7` time range (15m…30d) · `r` refresh now · `p`
-pause auto-refresh · `q` quit.
-
-> `run`, not `up -d`: the dashboard is interactive and needs a real terminal.
-> The `dashboard` service uses the `interactive` profile, so `up` ignores it.
-
-## 2. The nginx "all-rounder" log format
+## Configuring nginx
 
 Include [`nginx/nginx-log-format.conf`](nginx/nginx-log-format.conf) in your
-`http {}` block. It defines a single JSON format (`json_all`) with everything
-the analytics need:
+`http {}` block. It defines one JSON format, `json_all`, with `escape=json`, which
+makes it safe against log injection:
 
-| field | why it matters |
+| Field | Why it matters |
 |---|---|
-| `time_iso8601` | request end time (stored UTC) |
-| `remote_addr` | the address nginx saw — **your CDN edge** when behind a CDN |
+| `time_iso8601` | request end time (stored as UTC; offsets like `+03:00` are handled) |
+| `remote_addr` | the address nginx saw (your **CDN edge** when behind a CDN) |
 | `http_x_forwarded_for` | the visitor IP chain injected by the CDN |
 | `request` / `status` | method, path, protocol, HTTP status |
 | `body_bytes_sent`, `request_length` | traffic volume in both directions |
-| `request_time` | total nginx handling time — the latency users feel |
-| `upstream_response_time` / `upstream_connect_time` | application latency + connect latency (`0.010, 0.101` multi-hop values are handled) |
+| `request_time` | total nginx handling time, the latency users feel |
+| `upstream_response_time` / `upstream_connect_time` | application and connect latency (multi-hop values like `0.010, 0.101` are handled) |
 | `upstream_cache_status` | HIT/MISS/EXPIRED for cache analytics |
 | `http_referer`, `http_user_agent`, `http_host`, `scheme`, `server_name` | source and vhost breakdowns |
 
-### Behind a CDN — the important part
+### Behind a CDN
 
-The collector stores **both** addresses:
+The collector stores both addresses:
 
-- `client_ip` — the *real visitor*: the first **public** IP found in
-  `X-Forwarded-For` (the CDN writes `client, edge, edge…`), falling back to the
-  first XFF entry, then to `remote_addr`. Private ranges (RFC1918, CGNAT,
-  loopback, link-local, IPv6 ULA) are never mistaken for the visitor.
-- `cdn_ip` — `remote_addr`, i.e. the CDN edge node.
+- **`client_ip`**, the real visitor: the first *public* IP in `X-Forwarded-For`,
+  falling back to the first XFF entry, then `remote_addr`. Private ranges
+  (RFC 1918, CGNAT, loopback, link-local, IPv6 ULA) are never taken as the visitor.
+- **`cdn_ip`**: always `remote_addr`, i.e. the CDN edge node.
 
-The country is resolved from `client_ip`, never from the CDN edge.
+Countries are resolved from `client_ip`, never from the edge. Make sure your CDN
+sends `X-Forwarded-For`. Cloudflare does by default; Fastly, CloudFront and Akamai
+support it, so enable it there and verify.
 
-**Make sure your CDN actually sets `X-Forwarded-For`** (Cloudflare: "Managed
-Transforms → Add visitor location headers" is *not* needed, XFF is on by
-default; Fastly/CloudFront/Akamai all support it — enable and verify).
+## Ingestion modes
 
-## 3. Ingestion modes
+### UDP (recommended)
 
-### Mode A — UDP (recommended)
-
-nginx never blocks on the analytics stack: a `syslog:` access_log sends one
-UDP datagram per request (fire-and-forget). Loss is possible under extreme
-burst or if the collector is down, but at normal rates it is <0.1% and
-processing latency on the hot path is zero.
+Each request becomes one UDP datagram, so nginx never blocks on the analytics
+stack. Under normal load the loss is below 0.1%; packets can be lost during
+extreme bursts or while the collector is down.
 
 ```nginx
-# in http {} — point to the host running the collector container
 access_log syslog:server=10.0.0.5:5140,tag=nginx,facility=local0 json_all;
 ```
 
-The compose service publishes UDP `5140` (change with `UDP_PORT` in `.env`).
-One nginx server can ship to one collector; multiple nginx hosts can share the
-same collector.
+Compose publishes UDP `5140` (change it with `UDP_PORT`). Many nginx hosts can
+share one collector. No log rotation is involved.
 
-### Mode B — read-only mounted log files
+### Mounted log files
 
 ```nginx
 access_log /var/log/nginx/access.json json_all;
@@ -140,121 +144,135 @@ access_log /var/log/nginx/access.json json_all;
 
 ```bash
 # .env
-NGINX_LOG_DIR=/var/log/nginx      # host path
-LOG_FILES=/var/log/nginx/access.json   # container path, comma-separated
+NGINX_LOG_DIR=/var/log/nginx           # host path, mounted read-only
+LOG_FILES=/var/log/nginx/access.json   # container path(s), comma-separated
 ```
 
-The watcher polls every `WATCH_INTERVAL` (default 1 s), reads only appended
-bytes, and persists its read offsets (`/data/offsets.json` inside the
-`collector-data` volume) so it resumes exactly where it stopped after a
-restart or redeploy.
+```bash
+docker compose --profile file up -d
+```
 
-## 4. Log rotation (file mode)
+The watcher polls every `WATCH_INTERVAL`, reads only appended bytes, and persists
+offsets to `/data/offsets.json` so it resumes exactly where it stopped. By default
+it starts at the end of the file; set `START_FROM_BEGINNING=true` to import history.
 
-The collector supports both rotation styles — see
-[`deploy/logrotate-nginx-json`](deploy/logrotate-nginx-json) for a ready
-policy:
+**Log rotation:** both styles are supported, and
+[`deploy/logrotate-nginx-json`](deploy/logrotate-nginx-json) is a ready-made policy.
 
-- **`copytruncate`** (recommended): the watcher sees the file shrink and
-  restarts from offset 0. No USR1 dance.
-- **`create` / rename** (logrotate default): the watcher detects the inode
-  change at the same path and restarts from 0; nginx reopens via `USR1` in the
-  postrotate script.
+- `copytruncate` (recommended): the shrink is detected and reading restarts at 0.
+  No `USR1` needed.
+- `create` / rename: the inode change is detected and reading restarts at 0;
+  nginx reopens its log on `USR1` in `postrotate`.
 
-Both styles have an inherent sub-poll window (lines written between the last
-poll and the truncation). With the default 1 s polling this is negligible;
-lower `WATCH_INTERVAL` or use UDP mode if you need zero loss.
+Lines written between the last poll and the rotation can be lost. With the default
+1 s poll this is negligible; lower `WATCH_INTERVAL` or use UDP if you need zero loss.
 
-Collector-side behaviour, configurable via env:
+## GeoIP
 
-| var | default | meaning |
-|---|---|---|
-| `WATCH_INTERVAL` | `1s` | poll frequency |
-| `START_FROM_BEGINNING` | `false` | ingest existing file content on first start; default starts at EOF (real-time) |
-| `OFFSETS_FILE` | `/data/offsets.json` | persisted offsets (survives restarts) |
+When `/data/GeoLite2-Country.mmdb` is missing, the collector downloads it from
+`GEOIP_URL` (default `https://git.io/GeoLite2-Country.mmdb`, a community mirror)
+into the `collector-data` volume, once. To refresh, delete the file and restart
+the collector.
 
-UDP mode has no rotation concerns at all.
+**Offline servers:** set `GEOIP_URL=` (empty) in `.env`, or point it at a local
+mirror. Otherwise the startup download fails, and if outbound traffic is silently
+dropped the collector waits up to 2 minutes for it. To install by hand, copy a
+`GeoLite2-Country.mmdb` from your MaxMind account (free) into the volume:
 
-## 5. Offline GeoIP (country of the visitor)
+```bash
+docker cp GeoLite2-Country.mmdb "$(docker compose ps -q collector-udp):/data/"
+docker compose restart collector-udp     # file mode: collector-file
+```
 
-The collector parses **GeoLite2-Country.mmdb** itself (pure Go, no SDK).
+Check the logs for `GeoIP database loaded: /data/GeoLite2-Country.mmdb (GeoLite2-Country)`.
+Without a database everything still works: `country` stays empty and the country
+panels show a hint. GeoLite2-City also works. MaxMind's free license asks you to
+update the database every 30 days.
 
-**Auto-download:** if `/data/GeoLite2-Country.mmdb` is missing when the
-collector starts, it downloads `GEOIP_URL` (compose default
-`https://git.io/GeoLite2-Country.mmdb`) into the volume once. If the download
-fails (e.g. offline) it logs a warning and runs without GeoIP. Set `GEOIP_URL=`
-(empty) in `.env` to disable. To refresh, delete the file and restart the
-collector.
+## Dashboard
 
-**Offline / manual install:**
-
-1. Download GeoLite2-Country.mmdb **once** (any machine with internet, from
-   your MaxMind account — free — or a vendor mirror) and copy it to the
-   server, e.g. `/opt/nginx-log-analytics/GeoLite2-Country.mmdb`.
-2. Put it into the collector data volume (name must be exactly
-   `GeoLite2-Country.mmdb`):
-
-   ```bash
-   # easiest: copy into a running collector container
-   docker compose exec collector-udp true 2>/dev/null || true
-   docker cp GeoLite2-Country.mmdb "$(docker compose ps -q collector-udp):/data/"
-
-   # or find the volume on disk (usually
-   # /var/lib/docker/volumes/nginx-log-analytics_collector-data/_data/)
-   cp GeoLite2-Country.mmdb /var/lib/docker/volumes/nginx-log-analytics_collector-data/_data/
-   docker compose restart collector-udp   # file mode: restart collector-file
-   ```
-
-3. Verify in the logs: `GeoIP database loaded: /data/GeoLite2-Country.mmdb (GeoLite2-Country)`.
-
-Without a database the collector still runs — the `country` column stays
-empty and the dashboard's Countries panels show a hint instead. GeoLite2-City
-also works (same lookup path). Refresh the file monthly (MaxMind requires
-updates every 30 days for their free license).
-
-## 6. The dashboard
-
-One continuous, scrollable page of panels (Kibana-style), top to bottom:
+```bash
+docker compose --profile udp run --rm dashboard
+```
 
 | Panel | What it shows |
 |---|---|
 | **Metrics** | requests, unique visitors, countries, volume, avg rps, peak minute, 4xx/5xx and error %, latency avg/p95/p99, upstream share |
-| **Traffic over time** | histograms of requests, errors (4xx+5xx) and bandwidth over the whole period (UTC); empty buckets stay visible as gaps |
-| **Breakdown** | donut pie charts: status classes, countries, methods, cache status |
-| **Latency** | p50/p90/p95/p99/max of `request_time` and `upstream_time`, avg upstream connect, response-time histogram, slowest paths |
-| **Hour of day** | requests per hour-of-day histogram — find your high-visitor hours |
-| **Top source IPs** | top 15 `client_ip` with country, requests, distinct paths, avg latency, error %, load bars |
-| **Top countries** | requests, unique visitors, bytes, avg latency, error % |
-| **Paths & status codes** | top paths and status-code distribution as bar charts |
-| **Errors** | top error paths, top error source IPs (brute-force scanners show up here immediately) |
-| **Load** | avg rate, peak minute, load factor (peak vs average), busiest minutes, breakdown by method / scheme / host |
+| **Traffic over time** | requests, errors and bandwidth histograms (UTC); empty buckets stay visible as gaps |
+| **Breakdown** | donut charts for status classes, countries, methods and cache status |
+| **Latency** | p50/p90/p95/p99/max of `request_time` and upstream time, connect time, response-time histogram, slowest paths |
+| **Hour of day** | requests per hour, in `DASH_TZ` |
+| **Top source IPs** | top 15 visitors with country, requests, distinct paths, latency, error % |
+| **Top countries** | requests, unique visitors, bytes, latency, error % |
+| **Paths & status codes** | top paths and status-code distribution |
+| **Errors** | top error paths and error source IPs (scanners show up here immediately) |
+| **Load** | avg rate, peak minute, load factor, busiest minutes, method / scheme / host split |
 
-Time range (quick select in the header): `15m`, `1h` (default), `6h`, `12h`,
-`24h`, `7d`, `30d` — switch with `←/→` or `1-7`.
-Auto-refresh every `REFRESH_INTERVAL` (default 5 s); `p` pauses for stable
-screenshots.
+| Key | Action |
+|---|---|
+| `↑` `↓` / `j` `k` / mouse wheel | scroll |
+| `PgUp` `PgDn` / `space` `b` | page |
+| `g` `G` | top / end |
+| `←` `→` / `1`–`7` | time range: 15m, 1h (default), 6h, 12h, 24h, 7d, 30d |
+| `r` | refresh now |
+| `p` | pause auto-refresh |
+| `q` | quit |
 
-`DASH_TZ` (`.env`, default `UTC`) controls the timezone used for the
-hour-of-day panel — set it to your visitors' timezone (e.g. `Europe/Berlin`).
-All other times are UTC.
+The page refreshes every `REFRESH_INTERVAL` (default 5 s).
 
-## 7. Data model
+## Configuration
 
-Table `nginx.logs` (see [`clickhouse/init/01-schema.sql`](clickhouse/init/01-schema.sql)),
-a `MergeTree` partitioned by day, ordered by `(ts, client_ip)`. Retention is
-**forever** by default (your choice); a commented `TTL` example in the schema
-shows how to cap it later (`ALTER TABLE nginx.logs MODIFY TTL ...`).
+All settings are environment variables. Copy [`.env.example`](.env.example) to `.env`.
 
-Useful ad-hoc queries:
+**Collector**
 
-```bash
-docker compose exec clickhouse clickhouse-client --database nginx
+| Variable | Default | Description |
+|---|---|---|
+| `COLLECTOR_MODE` | `udp` | `udp` or `file` |
+| `UDP_LISTEN` | `:5140` | UDP bind address |
+| `LOG_FILES` | `/var/log/nginx/access.json` | comma-separated file paths (file mode) |
+| `WATCH_INTERVAL` | `1s` | file poll interval |
+| `START_FROM_BEGINNING` | `false` | import existing file content on first sight |
+| `OFFSETS_FILE` | `/data/offsets.json` | persisted file offsets |
+| `BATCH_SIZE` | `1000` | rows per insert |
+| `FLUSH_INTERVAL` | `2s` | max delay before an insert |
+| `QUEUE_LIMIT` | `200000` | re-queue cap during ClickHouse outages (oldest rows dropped and counted) |
+| `GEOIP_DB` | *(empty; compose: `/data/GeoLite2-Country.mmdb`)* | `.mmdb` path; empty disables country lookup |
+| `GEOIP_URL` | *(empty; compose: `https://git.io/GeoLite2-Country.mmdb`)* | downloaded to `GEOIP_DB` on start if that file is missing |
+| `STATS_INTERVAL` | `30s` | how often the stats line is logged |
 
--- error spike last 24h by hour
+**Dashboard**
+
+| Variable | Default | Description |
+|---|---|---|
+| `DASH_TZ` | `UTC` | timezone of the hour-of-day panel (e.g. `Europe/Berlin`); everything else is UTC |
+| `REFRESH_INTERVAL` | `5s` | auto-refresh interval |
+
+**Shared**
+
+| Variable | Default | Description |
+|---|---|---|
+| `CLICKHOUSE_URL` | `http://clickhouse:8123` | HTTP endpoint |
+| `CLICKHOUSE_DATABASE` | `nginx` | database |
+| `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | credentials |
+| `CLICKHOUSE_TABLE` | `logs` | table |
+
+## Data model & queries
+
+`nginx.logs` ([schema](clickhouse/init/01-schema.sql)) is a `MergeTree` table
+partitioned by day and ordered by `(ts, client_ip)`. Retention is unlimited; the
+schema has a commented `TTL` example for capping it. The schema is applied only on
+the database's first start, so existing deployments need a manual `ALTER` for
+schema changes.
+
+```sql
+-- docker compose exec clickhouse clickhouse-client --database nginx
+
+-- errors per hour, last 24h
 SELECT toHour(ts), countIf(status >= 500), countIf(status >= 400)
 FROM logs WHERE ts >= now() - INTERVAL 1 DAY GROUP BY 1 ORDER BY 1;
 
--- top UAs (crawler audit)
+-- top user agents (crawler audit)
 SELECT substring(user_agent, 1, 60), count() FROM logs
 WHERE ts >= now() - INTERVAL 7 DAY GROUP BY 1 ORDER BY 2 DESC LIMIT 10;
 
@@ -263,93 +281,55 @@ SELECT cdn_ip, sum(bytes), avg(request_time) FROM logs
 WHERE ts >= now() - INTERVAL 1 DAY GROUP BY 1 ORDER BY 2 DESC;
 ```
 
-## 8. Configuration reference
+## Offline deployment
 
-All collector settings are environment variables (see `.env.example`):
-
-| var | default | description |
-|---|---|---|
-| `COLLECTOR_MODE` | `udp` | `udp` or `file` |
-| `UDP_LISTEN` | `:5140` | UDP bind address (udp mode) |
-| `LOG_FILES` | `/var/log/nginx/access.json` | comma-separated file paths (file mode) |
-| `WATCH_INTERVAL` | `1s` | file poll interval |
-| `START_FROM_BEGINNING` | `false` | ingest pre-existing content on first sight |
-| `OFFSETS_FILE` | `/data/offsets.json` | watcher state |
-| `CLICKHOUSE_URL` | `http://clickhouse:8123` | HTTP endpoint |
-| `CLICKHOUSE_DATABASE` | `nginx` | database |
-| `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | credentials |
-| `CLICKHOUSE_TABLE` | `logs` | table |
-| `BATCH_SIZE` | `1000` | rows per insert |
-| `FLUSH_INTERVAL` | `2s` | max delay before an insert |
-| `QUEUE_LIMIT` | `200000` | re-queue cap during ClickHouse outages (oldest dropped + counted) |
-| `GEOIP_DB` | *(empty)* | path to `.mmdb`; empty disables country lookup |
-| `GEOIP_URL` | *(empty; compose: `https://git.io/GeoLite2-Country.mmdb`)* | downloaded to `GEOIP_DB` on start if that file is missing |
-| `STATS_INTERVAL` | `30s` | stderr stats line cadence |
-
-Dashboard: `CLICKHOUSE_URL`, `CLICKHOUSE_DATABASE`, `CLICKHOUSE_USER`,
-`CLICKHOUSE_PASSWORD`, `CLICKHOUSE_TABLE`, `DASH_TZ`, `REFRESH_INTERVAL`.
-
-ClickHouse itself binds `8123` to `127.0.0.1` in compose — the database is
-never exposed to the network; collector and dashboard talk over the internal
-compose network.
-
-## 9. Building & deploying offline
+`go.mod` has no requirements, so the build stage downloads nothing. Build where
+the base images are available and ship the result:
 
 ```bash
-docker compose build      # golang:1.22-alpine + alpine:3.20, no Go modules
+docker compose --profile udp build
 docker save nginx-log-analytics:latest | gzip > nla-image.tar.gz
-scp nla-image.tar.gz docker-compose.yml Dockerfile .env offline-server:
-# on the offline server
+scp nla-image.tar.gz docker-compose.yml .env offline-server:
+
+# on the offline server (also needs clickhouse/clickhouse-server:24.8-alpine)
 docker load < nla-image.tar.gz
 docker compose --profile udp up -d
 ```
 
-`go.mod` has **zero requirements** — the build stage performs no downloads.
-On the offline server, pre-pull or mirror the two base images
-(`golang:1.22-alpine`, `alpine:3.20`, `clickhouse/clickhouse-server:24.8-alpine`)
-or build once and ship the saved image as above.
+Prebuilt binaries for Linux, macOS and the BSDs are attached to each
+[GitHub release](../../releases). The dashboard is Linux-only.
 
-Run the self-tests anywhere you have Go (the GeoIP unit tests need the official
-MaxMind test databases — see `internal/mmdb/mmdb_test.go` header for the
-download; they skip cleanly if absent):
+## Development
 
 ```bash
 go test ./...
+go build ./cmd/collector ./cmd/dashboard ./cmd/loggen
 ```
 
-## 10. Validating without nginx (loggen)
-
-```bash
-# UDP: 500 fake requests/s with syslog headers, exactly like nginx
-docker compose --profile udp exec collector-udp loggen \
-    -mode udp -target 127.0.0.1:5140 -syslog -rate 500 -duration 60s
-
-# File mode: generate into a file the watcher tails
-loggen -mode file -file /var/log/nginx/access.json -rate 500
+```
+cmd/collector/      UDP + file ingestion, batching, retries, offsets
+cmd/dashboard/      terminal UI
+cmd/loggen/         synthetic traffic generator
+internal/nginxlog/  JSON log parser, XFF/CDN client-IP resolution
+internal/mmdb/      GeoIP .mmdb reader
+internal/chclient/  ClickHouse HTTP client
+nginx/              log_format to include in nginx
+clickhouse/init/    schema, applied on first DB start
+deploy/             logrotate policy for file mode
 ```
 
-## 11. Troubleshooting
+The GeoIP tests need MaxMind's test databases (see the header of
+`internal/mmdb/mmdb_test.go`) and skip if they are absent.
 
-| symptom | likely cause / fix |
+## Troubleshooting
+
+| Symptom | Cause / fix |
 |---|---|
-| collector log `clickhouse unreachable` then retries | ClickHouse still starting; inserts are re-queued and flushed once it answers. Persistent error: check `docker compose logs clickhouse` and credentials in `.env`. |
-| rows missing after deploy (file mode) | default is real-time start (EOF). Set `START_FROM_BEGINNING=true` for the first deploy if you want history. |
-| Countries panels empty | `GEOIP_DB` not set or file not in `/data/` of the collector container — section 5. |
-| `country` filled but wrong for some visitors | CDN not setting XFF for those requests; verify the edge config. |
-| dashboard `disconnected` | it runs on the compose network; run it via `docker compose run --rm dashboard` so it reaches `http://clickhouse:8123`. |
-| UDP packets lost | datagram size limit: access_log lines >~64 KB are impossible (nginx truncates request lines anyway); multiple fast producers → increase socket buffers or split listeners. |
-| duplicated rows after tests | `docker compose exec clickhouse clickhouse-client --database nginx --query "TRUNCATE TABLE logs"` wipes the table. |
-| offsets stuck / re-read old file | delete `/data/offsets.json` in the collector volume and restart; ensure rotated filenames do **not** match `LOG_FILES`. |
-
-## 12. Notes & guarantees
-
-- The collector batches (`BATCH_SIZE`, `FLUSH_INTERVAL`), retries transient
-  insert failures, and re-queues failed batches bounded by `QUEUE_LIMIT`
-  (oldest-first drop with counters in the stderr stats) — it will not OOM
-  during a ClickHouse outage, and it drains and flushes on SIGTERM.
-- Parser is strict: unparseable lines are counted (`parse_errors` in the
-  stats line) and skipped, never crash ingestion.
-- `escape=json` in the nginx format guarantees log-injection-safe JSON; the
-  dashboard additionally strips ANSI escapes from all data-driven output.
-- All timestamps normalise to UTC; `$time_iso8601` offsets (e.g. `+03:00`)
-  are handled.
+| `clickhouse unreachable`, then retries | ClickHouse is still starting; batches are re-queued and flushed once it answers. If it persists, check `docker compose logs clickhouse` and the credentials in `.env`. |
+| No rows after deploy (file mode) | Reading starts at the end of the file. Set `START_FROM_BEGINNING=true` to import history. |
+| Country panels empty | GeoIP download failed or `GEOIP_DB` is unset. Check the collector logs; see [GeoIP](#geoip). |
+| Country wrong for some visitors | The CDN isn't sending `X-Forwarded-For` for those requests. |
+| Dashboard shows `disconnected` | Run it with `docker compose --profile udp run --rm dashboard` so it reaches `clickhouse:8123` on the compose network. |
+| UDP packets lost | Sustained bursts from many producers: increase socket buffers or split listeners. |
+| Leftover test rows | `docker compose exec clickhouse clickhouse-client --database nginx --query "TRUNCATE TABLE logs"` |
+| File offsets stuck / old file re-read | Delete `/data/offsets.json` in the collector volume and restart. Make sure rotated file names don't match `LOG_FILES`. |
