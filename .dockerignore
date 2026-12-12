@@ -1,0 +1,4 @@
+bin/
+*.tar.gz
+.git/
+internal/mmdb/testdata/

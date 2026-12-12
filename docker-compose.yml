@@ -1,0 +1,124 @@
+# =============================================================================
+# nginx-log-analytics — docker-compose
+#
+# Usage:
+#   cp .env.example .env        # then edit
+#   docker compose --profile udp up -d    # UDP ingestion (recommended)
+#     or
+#   docker compose --profile file up -d   # read-only mounted log files
+#   docker compose up -d clickhouse      # ClickHouse alone (DB upgrade, etc.)
+#
+# Build (offline-safe: no Go modules to download):
+#   docker compose build
+# =============================================================================
+name: nginx-log-analytics
+
+services:
+  # ------------------------------------------------------------------------ 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    hostname: clickhouse
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      # Schema in clickhouse/init is applied automatically on FIRST start
+      # (empty data volume).
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+      # Optional tuning: uncomment and edit clickhouse/conf/override.xml
+      # - ./clickhouse/conf:/etc/clickhouse-server/config.d:ro
+    ports:
+      # Keep the HTTP interface bound to localhost only — do not expose the
+      # database to the network. The dashboard/collector talk over the
+      # internal compose network.
+      - "127.0.0.1:8123:8123"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ------------------------------------------------------- collector (UDP) --
+  # Receives nginx syslog packets:  access_log syslog:server=<host>:5140,tag=nginx json_all;
+  collector-udp:
+    build: .
+    image: nginx-log-analytics:latest
+    profiles: ["udp"]
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/collector"]
+    environment:
+      COLLECTOR_MODE: udp
+      UDP_LISTEN: ":5140"
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      BATCH_SIZE: "${BATCH_SIZE:-1000}"
+      FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
+      GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
+    volumes:
+      - collector-data:/data
+    ports:
+      - "${UDP_PORT:-5140}:5140/udp"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+  # ------------------------------------------------------ collector (file) --
+  # Tails nginx JSON logs mounted read-only:
+  #   access_log /var/log/nginx/access.json json_all;
+  collector-file:
+    build: .
+    image: nginx-log-analytics:latest
+    profiles: ["file"]
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/collector"]
+    environment:
+      COLLECTOR_MODE: file
+      LOG_FILES: ${LOG_FILES:-/var/log/nginx/access.json}
+      WATCH_INTERVAL: ${WATCH_INTERVAL:-1s}
+      START_FROM_BEGINNING: "${START_FROM_BEGINNING:-false}"
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      BATCH_SIZE: "${BATCH_SIZE:-1000}"
+      FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
+      GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
+    volumes:
+      - collector-data:/data
+      - ${NGINX_LOG_DIR:-/var/log/nginx}:/var/log/nginx:ro
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+  # -------------------------------------------------------------- dashboard --
+  # TUI:   docker compose --profile udp run --rm dashboard
+  # (run, NOT up -d: it is interactive and needs your terminal)
+  dashboard:
+    build: .
+    image: nginx-log-analytics:latest
+    profiles: ["interactive"]
+    entrypoint: ["/usr/local/bin/dashboard"]
+    environment:
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      DASH_TZ: ${DASH_TZ:-UTC}          # hour-of-day display timezone
+      REFRESH_INTERVAL: ${REFRESH_INTERVAL:-5s}
+    stdin_open: true
+    tty: true
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+volumes:
+  clickhouse-data:
+  collector-data:

@@ -1,0 +1,112 @@
+package mmdb
+
+import (
+	"net/netip"
+	"os"
+	"testing"
+)
+
+// The test databases are the official MaxMind test files from
+// https://github.com/maxmind/MaxMind-DB (test-data directory).
+// If they are not present the tests are skipped.
+
+const (
+	dbIPv4  = "testdata/MaxMind-DB-test-ipv4-24.mmdb"
+	dbIPv6  = "testdata/MaxMind-DB-test-ipv6-32.mmdb"
+	dbGeoCC = "testdata/GeoLite2-Country-Test.mmdb"
+)
+
+func TestParseIPv4(t *testing.T) {
+	r, err := Open(dbIPv4)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("test database not present")
+		}
+		t.Fatal(err)
+	}
+	if r.recordBits != 24 || r.ipVersion != 4 || r.nodeCount == 0 {
+		t.Fatalf("bad metadata: bits=%d ver=%d nodes=%d", r.recordBits, r.ipVersion, r.nodeCount)
+	}
+	// 1.1.1.1/32 is the first network in this database.
+	v, err := r.Lookup(netip.MustParseAddr("1.1.1.1"))
+	if err != nil {
+		t.Fatalf("lookup 1.1.1.1: %v", err)
+	}
+	m, ok := v.(map[string]any)
+	if !ok || m["ip"] != "1.1.1.1" {
+		t.Fatalf("unexpected record for 1.1.1.1: %#v", v)
+	}
+	// 255.255.255.255 must not be in the DB.
+	if _, err := r.Lookup(netip.MustParseAddr("255.255.255.255")); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound for 255.255.255.255, got %v (%#v)", err, v)
+	}
+}
+
+func TestParseIPv6(t *testing.T) {
+	r, err := Open(dbIPv6)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("test database not present")
+		}
+		t.Fatal(err)
+	}
+	if r.recordBits != 32 || r.ipVersion != 6 {
+		t.Fatalf("bad metadata: bits=%d ver=%d", r.recordBits, r.ipVersion)
+	}
+	// ::1:ffff:ffff is one of the networks in this database.
+	v, err := r.Lookup(netip.MustParseAddr("::1:ffff:ffff"))
+	if err != nil {
+		t.Fatalf("lookup ::1:ffff:ffff: %v", err)
+	}
+	m, _ := v.(map[string]any)
+	if m["ip"] != "::1:ffff:ffff" {
+		t.Fatalf("unexpected record for ::1:ffff:ffff: %#v", v)
+	}
+}
+
+func TestGeoLiteCountry(t *testing.T) {
+	r, err := Open(dbGeoCC)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("test database not present")
+		}
+		t.Fatal(err)
+	}
+	t.Logf("database_type: %s, nodes: %d, bits: %d, ip_version: %d",
+		r.databaseType, r.nodeCount, r.recordBits, r.ipVersion)
+	if r.databaseType != "GeoLite2-Country" {
+		t.Fatalf("unexpected database_type %q", r.databaseType)
+	}
+	// Well-known ranges from the MaxMind test database.
+	for _, tc := range []struct {
+		ip      string
+		want    string
+		wantErr error
+	}{
+		{"81.2.69.160", "GB", nil},
+		{"81.2.69.192", "GB", nil},
+		{"89.160.20.128", "SE", nil},
+		{"216.160.83.56", "US", nil},
+		{"203.0.113.0", "", ErrNotFound}, // documentation range
+	} {
+		got, err := r.LookupCountry(netip.MustParseAddr(tc.ip))
+		if tc.wantErr != nil {
+			if err != tc.wantErr {
+				t.Errorf("%s: expected error %v, got %v", tc.ip, tc.wantErr, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.ip, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%s: got country %q, want %q", tc.ip, got, tc.want)
+		}
+	}
+	// IPv4 address encoded as IPv4-mapped IPv6 must resolve to the same record.
+	cc, err := r.LookupCountry(netip.MustParseAddr("::ffff:81.2.69.160"))
+	if err != nil || cc != "GB" {
+		t.Errorf("IPv4-mapped lookup: got %q, err=%v; want GB", cc, err)
+	}
+}
