@@ -6,9 +6,10 @@ import (
 	"time"
 )
 
-// renderTest exercises every tab renderer with empty and populated data at
-// several terminal sizes; any panic or multi-byte corruption shows up here.
-func TestAllTabsRender(t *testing.T) {	d := snapshot{}
+// TestPageRender renders the scrollable page with empty and populated data at
+// several terminal sizes and scroll offsets; any panic or overflow shows up here.
+func TestPageRender(t *testing.T) {
+	d := snapshot{}
 	d.overview.Requests = 1234
 	d.overview.Visitors = 99
 	d.overview.Countries = 5
@@ -23,7 +24,7 @@ func TestAllTabsRender(t *testing.T) {	d := snapshot{}
 	d.overview.UpstreamReq = 600
 	d.overview.AvgUpstream = 0.2
 	d.overview.AvgRT, d.overview.P95RT, d.overview.P99RT = 0.1, 0.5, 0.9
-	d.timeline = []bucket{{"2026-12-08 10:00", 100, 10, 5}, {"2026-12-08 10:01", 200, 20, 1}}
+	d.timeline = []bucket{{"2026-12-08 10:00", 100, 10, 5, 4096}, {"2026-12-08 10:01", 200, 20, 1, 8192}}
 	for i := range d.hours {
 		d.hours[i] = hourRow{Hour: i, Requests: uint64(100 + i), Visitors: 5, AvgRT: 0.1, ErrPct: 1}
 	}
@@ -40,47 +41,66 @@ func TestAllTabsRender(t *testing.T) {	d := snapshot{}
 	d.methods = []kvRow{{"GET", 1000, 0}, {"POST", 100, 0}}
 	d.schemes = []kvRow{{"https", 1100, 0}}
 	d.hosts = []kvRow{{"example.com", 1100, 0}}
+	d.topPaths = []kvRow{{"/index.html", 800, 0}, {"/api/v1/items", 300, 0}}
+	d.latHist = [len(latBuckets)]uint64{500, 300, 200, 100, 50, 20, 5, 1}
 	d.busiest = []kvRow{{"2026-12-08 10:00", 300, 0}, {"2026-12-08 10:01", 200, 0}}
 
-	a := &app{db: "nginx", table: "logs", tz: "UTC", connOK: true, updated: time.Now()}
 	cfg := dashConfig{Database: "nginx", Table: "logs"}
-	for tab := range tabRenders {
-		for _, size := range [][2]int{{80, 24}, {120, 40}, {40, 12}} {
-			a.tab = tab
-			a.period = 0
-			out := a.render(size[0], size[1], cfg)
-			if out == "" {
-				t.Fatalf("tab %d rendered empty", tab)
-			}
-			if strings.Contains(out, "NaN") || strings.Contains(out, "undefined") {
-				t.Fatalf("tab %d output contains NaN/undefined", tab)
-			}
-			// every line must not exceed the width (ANSI-stripped)
-			for _, l := range strings.Split(out, "\r\n") {
-				if visibleLen(l) > size[0] {
-					t.Fatalf("tab %d line exceeds width %d: %q", tab, size[0], visibleLen(l))
+	for _, data := range []snapshot{{}, d} {
+		for _, size := range [][2]int{{80, 24}, {120, 40}, {40, 12}, {200, 60}} {
+			for _, scroll := range []int{0, 15, 1 << 30} {
+				a := &app{db: "nginx", table: "logs", tz: "UTC", connOK: true, updated: time.Now(), period: defaultPeriod, data: data, scroll: scroll}
+				out := a.render(size[0], size[1], cfg)
+				if strings.Contains(out, "NaN") || strings.Contains(out, "undefined") {
+					t.Fatalf("output contains NaN/undefined")
+				}
+				lines := strings.Split(out, "\r\n")
+				// exactly one screen; a longer page scrolls instead of overflowing
+				if len(lines) != size[1] {
+					t.Fatalf("size %v scroll %d: %d lines, want %d", size, scroll, len(lines), size[1])
+				}
+				for _, l := range lines {
+					if visibleLen(l) > size[0] {
+						t.Fatalf("size %v: line exceeds width: %q", size, visibleLen(l))
+					}
+				}
+				if a.scroll < 0 || a.scroll > len(a.page(size[0])) {
+					t.Fatalf("scroll %d not clamped: %d", scroll, a.scroll)
 				}
 			}
 		}
 	}
 }
 
-// visibleLen strips ANSI sequences (keeps block chars, which are single-width).
-func visibleLen(s string) int {
-	n := 0
-	inEsc := false
-	for _, r := range s {
-		if inEsc {
-			if r == 'm' {
-				inEsc = false
-			}
-			continue
-		}
-		if r == 0x1b {
-			inEsc = true
-			continue
-		}
-		n++
+func TestFillBuckets(t *testing.T) {
+	got := []bucket{{Time: "2026-12-08 10:00:00.000", Requests: 5}, {Time: "2026-12-08 10:02:00.000", Requests: 7}}
+	out := fillBuckets(got, "2026-12-08 10:04:00.000", 60, 5)
+	want := []uint64{0, 5, 0, 7, 0, 0} // 09:59 … 10:04
+	if len(out) != len(want) {
+		t.Fatalf("got %d buckets, want %d: %+v", len(out), len(want), out)
 	}
-	return n
+	for i, b := range out {
+		if b.Requests != want[i] {
+			t.Fatalf("bucket %d (%s) = %d, want %d", i, b.Time, b.Requests, want[i])
+		}
+	}
+	if out[0].Time != "2026-12-08 09:59:00" || out[5].Time != "2026-12-08 10:04:00" {
+		t.Fatalf("bad range %s … %s", out[0].Time, out[5].Time)
+	}
+}
+
+func TestPieSlices(t *testing.T) {
+	// one item at 100%: every ring pixel is slice 0, no "other"
+	out := pie("P", []shareItem{{"a", 10, cRed}}, 10, 60)
+	if strings.Contains(strings.Join(out, ""), "other") || !strings.Contains(out[1], cRed) {
+		t.Fatalf("unexpected pie: %q", out)
+	}
+	// items short of total get an "other" slice
+	out = pie("P", []shareItem{{"a", 3, cRed}, {"b", 3, cGreen}}, 10, 60)
+	if !strings.Contains(strings.Join(out, ""), "other") {
+		t.Fatalf("missing other slice: %q", out)
+	}
+	if bgOf(cRed) != "\x1b[41m" || bgOf(cGray) != "\x1b[100m" {
+		t.Fatalf("bgOf: %q %q", bgOf(cRed), bgOf(cGray))
+	}
 }

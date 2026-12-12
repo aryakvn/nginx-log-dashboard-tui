@@ -1,7 +1,8 @@
 // dashboard is a terminal-UI analytics dashboard over the nginx.logs
 // ClickHouse table collected by cmd/collector.
 //
-// Controls:  1-8 tabs · ←/→ period · r refresh · p pause · q quit
+// One continuous page of panels. Controls: ↑/↓ j/k wheel scroll · PgUp/PgDn
+// space page · g/G top/end · ←/→ 1-7 time range · r refresh · p pause · q quit
 package main
 
 import (
@@ -88,8 +89,9 @@ func (t *tty) size() (int, int) {
 }
 
 const (
-	ansiAltOn     = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
-	ansiAltOff    = "\x1b[2J\x1b[?25h\x1b[?1049l"
+	// ?1000h+?1006h: SGR mouse reporting so the wheel scrolls the page
+	ansiAltOn     = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H"
+	ansiAltOff    = "\x1b[?1006l\x1b[?1000l\x1b[2J\x1b[?25h\x1b[?1049l"
 	ansiClearHome = "\x1b[2J\x1b[H"
 )
 
@@ -99,16 +101,18 @@ var periods = []struct {
 	Label   string
 	Query   string // ClickHouse INTERVAL expression
 	Seconds int
+	Bucket  int // histogram bucket seconds (~100-170 bars)
 }{
-	{"1h", "1 HOUR", 3600},
-	{"6h", "6 HOUR", 6 * 3600},
-	{"12h", "12 HOUR", 12 * 3600},
-	{"24h", "1 DAY", 24 * 3600},
-	{"7d", "7 DAY", 7 * 86400},
-	{"30d", "30 DAY", 30 * 86400},
+	{"15m", "15 MINUTE", 900, 10},
+	{"1h", "1 HOUR", 3600, 30},
+	{"6h", "6 HOUR", 6 * 3600, 180},
+	{"12h", "12 HOUR", 12 * 3600, 300},
+	{"24h", "1 DAY", 24 * 3600, 600},
+	{"7d", "7 DAY", 7 * 86400, 3600},
+	{"30d", "30 DAY", 30 * 86400, 6 * 3600},
 }
 
-var tabNames = []string{"Overview", "Timeline", "Top IPs", "Countries", "Hours", "Latency", "Status", "Load"}
+const defaultPeriod = 1 // 1h
 
 // app holds the whole dashboard state.
 type app struct {
@@ -118,7 +122,10 @@ type app struct {
 	table    string
 	tz       string // display timezone for hour-of-day (ClickHouse tz name)
 	period   int
-	tab      int
+	scroll   int // first page line shown
+	viewH    int // page lines visible in the last render
+	fetching bool
+	redraw   chan struct{}
 	paused   bool
 	lastErr  string
 	connOK   bool
@@ -139,7 +146,8 @@ func main() {
 	}
 	defer t.restore()
 
-	a := &app{ch: ch, db: cfg.Database, table: cfg.Table, tz: cfg.TZ}
+	forceRefresh := make(chan struct{}, 1)
+	a := &app{ch: ch, db: cfg.Database, table: cfg.Table, tz: cfg.TZ, period: defaultPeriod, redraw: forceRefresh}
 	t.out.WriteString(ansiAltOn)
 	defer t.out.WriteString(ansiAltOff + "\n")
 
@@ -167,8 +175,7 @@ func main() {
 	tick := time.NewTicker(cfg.Refresh)
 	defer tick.Stop()
 
-	forceRefresh := make(chan struct{}, 1)
-	forceRefresh <- struct{}{} // first paint after fetch
+	forceRefresh <- struct{}{} // first paint; refresh() repaints again when data lands
 
 	for {
 		select {
@@ -205,19 +212,24 @@ func (a *app) handleKeys(b []byte, cfg dashConfig, force chan struct{}) bool {
 	defer a.mu.Unlock()
 	switch {
 	case s == "q" || s == "Q" || s == "\x03" || s == "\x1b":
-		if s == "\x1b" && len(b) > 1 {
-			break // escape sequence (arrow keys), not bare ESC
-		}
 		return true
-	case s == "\t" || s == "l":
-		a.tab = (a.tab + 1) % len(tabNames)
-	case s == "h" || s == "H":
-		a.tab = (a.tab + len(tabNames) - 1) % len(tabNames)
-	case len(s) == 1 && s[0] >= '1' && s[0] <= '8':
-		a.tab = int(s[0] - '1')
-		if a.tab >= len(tabNames) {
-			a.tab = len(tabNames) - 1
-		}
+	case strings.HasPrefix(s, "\x1b[<"): // SGR mouse: button 64 wheel up, 65 wheel down
+		a.scroll += 3 * (strings.Count(s, "\x1b[<65;") - strings.Count(s, "\x1b[<64;"))
+	case s == "j" || s == "\x1b[B" || s == "\x1bOB":
+		a.scroll++
+	case s == "k" || s == "\x1b[A" || s == "\x1bOA":
+		a.scroll--
+	case s == " " || s == "\x1b[6~" || s == "\x06":
+		a.scroll += maxInt(a.viewH-2, 1)
+	case s == "b" || s == "\x1b[5~" || s == "\x02":
+		a.scroll -= maxInt(a.viewH-2, 1)
+	case s == "g" || s == "\x1b[H" || s == "\x1b[1~":
+		a.scroll = 0
+	case s == "G" || s == "\x1b[F" || s == "\x1b[4~":
+		a.scroll = 1 << 30 // clamped by render
+	case len(s) == 1 && s[0] >= '1' && int(s[0]-'1') < len(periods):
+		a.period = int(s[0] - '1')
+		go a.refresh(cfg)
 	case strings.Contains(s, "\x1b[C"): // right
 		a.period = (a.period + 1) % len(periods)
 		go a.refresh(cfg)

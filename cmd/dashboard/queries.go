@@ -35,6 +35,7 @@ type bucket struct {
 	Requests uint64
 	Visitors uint64
 	Errors   uint64
+	Bytes    uint64
 }
 
 type ipRow struct {
@@ -103,14 +104,20 @@ type snapshot struct {
 	busiest   []kvRow // busiest minutes
 	schemes   []kvRow
 	hosts     []kvRow
+	topPaths  []kvRow
+	latHist   [len(latBuckets)]uint64 // request_time histogram, see latBuckets
 }
 
 // ---------------------------------------------------------------- fetching --
 
 func (a *app) refresh(cfg dashConfig) {
 	a.mu.Lock()
+	if a.fetching { // the running fetch re-runs itself if the period changed
+		a.mu.Unlock()
+		return
+	}
+	a.fetching = true
 	period := a.period
-	tab := a.tab
 	a.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -129,52 +136,13 @@ func (a *app) refresh(cfg dashConfig) {
 		a.connOK = true
 		a.mu.Unlock()
 
-		if e := fetchOverview(ctx, a, period, &s); e != nil {
-			return e
-		}
-		// Cheap tabs are fetched always so Overview can stay complete;
-		// heavy tab-specific queries run only for the active tab.
-		if e := fetchTimeline(ctx, a, period, &s); e != nil {
-			return e
-		}
-		switch tab {
-		case 2:
-			if e := fetchTopIPs(ctx, a, period, &s); e != nil {
-				return e
-			}
-		case 3:
-			if e := fetchCountries(ctx, a, period, &s); e != nil {
-				return e
-			}
-		case 4:
-			if e := fetchHours(ctx, a, period, &s); e != nil {
-				return e
-			}
-		case 5:
-			if e := fetchLatency(ctx, a, period, &s); e != nil {
-				return e
-			}
-			if e := fetchSlowPaths(ctx, a, period, &s); e != nil {
-				return e
-			}
-			if e := fetchCacheDist(ctx, a, period, &s); e != nil {
-				return e
-			}
-		case 6:
-			if e := fetchStatuses(ctx, a, period, &s); e != nil {
-				return e
-			}
-			if e := fetchErrPaths(ctx, a, period, &s); e != nil {
-				return e
-			}
-			if e := fetchErrIPs(ctx, a, period, &s); e != nil {
-				return e
-			}
-		case 7:
-			if e := fetchBusiest(ctx, a, period, &s); e != nil {
-				return e
-			}
-			if e := fetchMethodsSchemesHosts(ctx, a, period, &s); e != nil {
+		// fetchOverview first: fetchLatency reuses its average.
+		for _, f := range []func(context.Context, *app, int, *snapshot) error{
+			fetchOverview, fetchTimeline, fetchTopIPs, fetchCountries, fetchTopPaths, fetchLatHist,
+			fetchHours, fetchLatency, fetchSlowPaths, fetchCacheDist, fetchStatuses, fetchErrPaths,
+			fetchErrIPs, fetchBusiest, fetchMethodsSchemesHosts,
+		} {
+			if e := f(ctx, a, period, &s); e != nil {
 				return e
 			}
 		}
@@ -182,16 +150,25 @@ func (a *app) refresh(cfg dashConfig) {
 	}()
 
 	a.mu.Lock()
+	stale := a.period != period
 	if err != nil {
 		a.lastErr = err.Error()
 		log.Printf("refresh: %v", err)
-	} else {
+	} else if !stale {
 		a.data = s
 		a.updated = time.Now()
 		a.lastErr = ""
 	}
 	a.refreshN++
+	a.fetching = false
 	a.mu.Unlock()
+	if stale {
+		go a.refresh(cfg)
+	}
+	select {
+	case a.redraw <- struct{}{}:
+	default:
+	}
 }
 
 // helpers to unpack map[string]string rows
@@ -269,29 +246,61 @@ func fetchOverview(ctx context.Context, a *app, period int, s *snapshot) error {
 	return nil
 }
 
-// fetchTimeline: requests per bucket for the period (bucket sized for ~60 bars).
+// fetchTimeline: per-bucket traffic over the whole period, empty buckets as zeros.
 func fetchTimeline(ctx context.Context, a *app, period int, s *snapshot) error {
-	bsec := periods[period].Seconds / 60
-	if bsec < 60 {
-		bsec = 60
-	}
+	p := periods[period]
 	rows, err := a.q(ctx, fmt.Sprintf(`SELECT
 		toString(toStartOfInterval(ts, INTERVAL %d SECOND)) AS b,
+		toString(toStartOfInterval(now64(3, 'UTC'), INTERVAL %d SECOND)) AS nowb,
 		count() AS requests,
 		uniqExact(client_ip) AS visitors,
-		countIf(status >= 400) AS errors
+		countIf(status >= 400) AS errors,
+		sum(bytes) AS bytes
 	FROM %s.%s `+wherePeriod+`
-	GROUP BY b ORDER BY b`, bsec, a.db, a.table, periods[period].Query))
+	GROUP BY b ORDER BY b`, p.Bucket, p.Bucket, a.db, a.table, p.Query))
 	if err != nil {
 		return err
 	}
+	var got []bucket
 	for _, r := range rows {
 		req, _ := strconv.ParseUint(r["requests"], 10, 64)
 		vis, _ := strconv.ParseUint(r["visitors"], 10, 64)
 		errs, _ := strconv.ParseUint(r["errors"], 10, 64)
-		s.timeline = append(s.timeline, bucket{Time: r["b"], Requests: req, Visitors: vis, Errors: errs})
+		bts, _ := strconv.ParseUint(r["bytes"], 10, 64)
+		got = append(got, bucket{Time: r["b"], Requests: req, Visitors: vis, Errors: errs, Bytes: bts})
+	}
+	if len(rows) > 0 {
+		s.timeline = fillBuckets(got, rows[0]["nowb"], p.Bucket, p.Seconds/p.Bucket)
 	}
 	return nil
+}
+
+// fillBuckets returns n+1 consecutive buckets ending at the "now" bucket,
+// zero where ClickHouse returned no row, so outages show as gaps instead of
+// vanishing from the x axis. Times are UTC "YYYY-MM-DD hh:mm:ss[.fff]".
+func fillBuckets(got []bucket, now string, step, n int) []bucket {
+	parse := func(v string) (int64, bool) {
+		t, err := time.Parse("2006-01-02 15:04:05", v[:min(len(v), 19)])
+		return t.Unix(), err == nil
+	}
+	end, ok := parse(now)
+	if !ok {
+		return got
+	}
+	byTime := make(map[int64]bucket, len(got))
+	for _, b := range got {
+		if t, ok := parse(b.Time); ok {
+			byTime[t] = b
+			end = max(end, t) // rows ahead of the server clock still show
+		}
+	}
+	out := make([]bucket, 0, n+1)
+	for t := end - int64(n*step); t <= end; t += int64(step) {
+		b := byTime[t]
+		b.Time = time.Unix(t, 0).UTC().Format("2006-01-02 15:04:05")
+		out = append(out, b)
+	}
+	return out
 }
 
 func fetchTopIPs(ctx context.Context, a *app, period int, s *snapshot) error {
@@ -522,6 +531,43 @@ func fetchMethodsSchemesHosts(ctx context.Context, a *app, period int, s *snapsh
 	for _, r := range rows {
 		c, _ := strconv.ParseUint(r["c"], 10, 64)
 		s.hosts = append(s.hosts, kvRow{Key: r["k"], Value: c})
+	}
+	return nil
+}
+
+func fetchTopPaths(ctx context.Context, a *app, period int, s *snapshot) error {
+	rows, err := a.q(ctx, fmt.Sprintf(`SELECT path AS k, count() AS c
+		FROM %s.%s `+wherePeriod+` GROUP BY k ORDER BY c DESC LIMIT 10`, a.db, a.table, periods[period].Query))
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		c, _ := strconv.ParseUint(r["c"], 10, 64)
+		s.topPaths = append(s.topPaths, kvRow{Key: r["k"], Value: c})
+	}
+	return nil
+}
+
+// latBuckets are the upper bounds (seconds) of the request_time histogram;
+// the last bucket is open-ended.
+var latBuckets = [...]float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 0}
+
+func fetchLatHist(ctx context.Context, a *app, period int, s *snapshot) error {
+	var cond strings.Builder
+	for i, ub := range latBuckets[:len(latBuckets)-1] {
+		fmt.Fprintf(&cond, "request_time < %g, %d, ", ub, i)
+	}
+	rows, err := a.q(ctx, fmt.Sprintf(`SELECT multiIf(%s%d) AS b, count() AS c
+		FROM %s.%s `+wherePeriod+` GROUP BY b`, cond.String(), len(latBuckets)-1, a.db, a.table, periods[period].Query))
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		b, _ := strconv.Atoi(r["b"])
+		c, _ := strconv.ParseUint(r["c"], 10, 64)
+		if b >= 0 && b < len(s.latHist) {
+			s.latHist[b] = c
+		}
 	}
 	return nil
 }

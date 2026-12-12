@@ -73,8 +73,9 @@ docker compose --profile file up -d     # file-watcher mode
 docker compose --profile udp run --rm dashboard
 ```
 
-Dashboard keys: `[1-8]` switch tabs · `←/→` change period (1h…30d) · `r`
-refresh now · `p` pause auto-refresh · `q` quit. `Tab`/`h`/`l` also switch tabs.
+Dashboard keys: `↑/↓` `j/k` or mouse wheel scroll · `PgUp/PgDn` `space/b` page ·
+`g/G` top/end · `←/→` or `1-7` time range (15m…30d) · `r` refresh now · `p`
+pause auto-refresh · `q` quit.
 
 > `run`, not `up -d`: the dashboard is interactive and needs a real terminal.
 > The `dashboard` service uses the `interactive` profile, so `up` ignores it.
@@ -199,29 +200,34 @@ network). To install:
 3. Verify in the logs: `GeoIP database loaded: /data/GeoLite2-Country.mmdb (GeoLite2-Country)`.
 
 Without a database the collector still runs — the `country` column stays
-empty and the dashboard's Countries tab shows a hint instead. GeoLite2-City
+empty and the dashboard's Countries panels show a hint instead. GeoLite2-City
 also works (same lookup path). Refresh the file monthly (MaxMind requires
 updates every 30 days for their free license).
 
 ## 6. The dashboard
 
-| Tab | What it shows |
-|---|---|
-| **1 Overview** | requests, unique visitors, countries, volume, avg rps, peak minute, status mix, latency (avg/p95/p99), upstream share, top-5 IPs and countries, busiest hour |
-| **2 Timeline** | requests per time bucket over the selected period (bucket auto-sized), error totals |
-| **3 Top IPs** | top 15 `client_ip` with country, requests, distinct paths, avg latency, error %, load bars |
-| **4 Countries** | top countries: requests, unique visitors, bytes, avg latency, error % |
-| **5 Hours** | requests per hour-of-day (vertical heatmap) + visitors/avg-latency/error table — find your high-visitor hours |
-| **6 Latency** | p50/p90/p95/p99/max of `request_time` and `upstream_time`, avg upstream connect, slowest paths, cache-status distribution |
-| **7 Status** | status-code distribution, top error paths, top error source IPs (brute-force scanners show up here immediately) |
-| **8 Load** | avg rate, peak minute, load factor (peak vs average), busiest minutes, breakdown by method / scheme / host |
+One continuous, scrollable page of panels (Kibana-style), top to bottom:
 
-Periods: `1h`, `6h`, `12h`, `24h`, `7d`, `30d` — switch with `←/→`.
+| Panel | What it shows |
+|---|---|
+| **Metrics** | requests, unique visitors, countries, volume, avg rps, peak minute, 4xx/5xx and error %, latency avg/p95/p99, upstream share |
+| **Traffic over time** | histograms of requests, errors (4xx+5xx) and bandwidth over the whole period (UTC); empty buckets stay visible as gaps |
+| **Breakdown** | donut pie charts: status classes, countries, methods, cache status |
+| **Latency** | p50/p90/p95/p99/max of `request_time` and `upstream_time`, avg upstream connect, response-time histogram, slowest paths |
+| **Hour of day** | requests per hour-of-day histogram — find your high-visitor hours |
+| **Top source IPs** | top 15 `client_ip` with country, requests, distinct paths, avg latency, error %, load bars |
+| **Top countries** | requests, unique visitors, bytes, avg latency, error % |
+| **Paths & status codes** | top paths and status-code distribution as bar charts |
+| **Errors** | top error paths, top error source IPs (brute-force scanners show up here immediately) |
+| **Load** | avg rate, peak minute, load factor (peak vs average), busiest minutes, breakdown by method / scheme / host |
+
+Time range (quick select in the header): `15m`, `1h` (default), `6h`, `12h`,
+`24h`, `7d`, `30d` — switch with `←/→` or `1-7`.
 Auto-refresh every `REFRESH_INTERVAL` (default 5 s); `p` pauses for stable
 screenshots.
 
 `DASH_TZ` (`.env`, default `UTC`) controls the timezone used for the
-hour-of-day tab — set it to your visitors' timezone (e.g. `Europe/Berlin`).
+hour-of-day panel — set it to your visitors' timezone (e.g. `Europe/Berlin`).
 All other times are UTC.
 
 ## 7. Data model
@@ -319,7 +325,7 @@ loggen -mode file -file /var/log/nginx/access.json -rate 500
 |---|---|
 | collector log `clickhouse unreachable` then retries | ClickHouse still starting; inserts are re-queued and flushed once it answers. Persistent error: check `docker compose logs clickhouse` and credentials in `.env`. |
 | rows missing after deploy (file mode) | default is real-time start (EOF). Set `START_FROM_BEGINNING=true` for the first deploy if you want history. |
-| Countries tab empty | `GEOIP_DB` not set or file not in `/data/` of the collector container — section 5. |
+| Countries panels empty | `GEOIP_DB` not set or file not in `/data/` of the collector container — section 5. |
 | `country` filled but wrong for some visitors | CDN not setting XFF for those requests; verify the edge config. |
 | dashboard `disconnected` | it runs on the compose network; run it via `docker compose run --rm dashboard` so it reaches `http://clickhouse:8123`. |
 | UDP packets lost | datagram size limit: access_log lines >~64 KB are impossible (nginx truncates request lines anyway); multiple fast producers → increase socket buffers or split listeners. |
