@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"sync"
@@ -232,10 +234,16 @@ type geoResolver struct {
 	r *mmdb.Reader
 }
 
-func newGeoResolver(path string) *geoResolver {
+func newGeoResolver(path, url string) *geoResolver {
 	if path == "" {
 		log.Print("GEOIP_DB not set: country column will be empty")
 		return &geoResolver{}
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) && url != "" {
+		log.Printf("GeoIP database %s missing, downloading %s", path, url)
+		if err := downloadMMDB(path, url); err != nil {
+			log.Printf("WARNING: GeoIP download failed: %v", err)
+		}
 	}
 	r, err := mmdb.Open(path)
 	if err != nil {
@@ -244,6 +252,32 @@ func newGeoResolver(path string) *geoResolver {
 	}
 	log.Printf("GeoIP database loaded: %s (%s)", path, r.DatabaseType())
 	return &geoResolver{r: r}
+}
+
+// downloadMMDB fetches url, checks it parses as an .mmdb and atomically
+// writes it to path.
+func downloadMMDB(path, url string) error {
+	client := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+	if err != nil {
+		return err
+	}
+	if _, err := mmdb.Parse(buf); err != nil {
+		return fmt.Errorf("downloaded file is not a valid .mmdb: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // countryOf returns the ISO country code of the already-resolved client IP

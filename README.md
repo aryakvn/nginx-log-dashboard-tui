@@ -177,8 +177,16 @@ UDP mode has no rotation concerns at all.
 
 ## 5. Offline GeoIP (country of the visitor)
 
-The collector parses **GeoLite2-Country.mmdb** itself (pure Go, no SDK, no
-network). To install:
+The collector parses **GeoLite2-Country.mmdb** itself (pure Go, no SDK).
+
+**Auto-download:** if `/data/GeoLite2-Country.mmdb` is missing when the
+collector starts, it downloads `GEOIP_URL` (compose default
+`https://git.io/GeoLite2-Country.mmdb`) into the volume once. If the download
+fails (e.g. offline) it logs a warning and runs without GeoIP. Set `GEOIP_URL=`
+(empty) in `.env` to disable. To refresh, delete the file and restart the
+collector.
+
+**Offline / manual install:**
 
 1. Download GeoLite2-Country.mmdb **once** (any machine with internet, from
    your MaxMind account — free — or a vendor mirror) and copy it to the
@@ -275,6 +283,7 @@ All collector settings are environment variables (see `.env.example`):
 | `FLUSH_INTERVAL` | `2s` | max delay before an insert |
 | `QUEUE_LIMIT` | `200000` | re-queue cap during ClickHouse outages (oldest dropped + counted) |
 | `GEOIP_DB` | *(empty)* | path to `.mmdb`; empty disables country lookup |
+| `GEOIP_URL` | *(empty; compose: `https://git.io/GeoLite2-Country.mmdb`)* | downloaded to `GEOIP_DB` on start if that file is missing |
 | `STATS_INTERVAL` | `30s` | stderr stats line cadence |
 
 Dashboard: `CLICKHOUSE_URL`, `CLICKHOUSE_DATABASE`, `CLICKHOUSE_USER`,

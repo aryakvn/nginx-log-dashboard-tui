@@ -45,6 +45,7 @@ type Config struct {
 	QueueLimit    int
 
 	GeoIPDB     string // optional path to GeoLite2-Country.mmdb
+	GeoIPURL    string // downloaded to GeoIPDB on start when that file is missing
 	OffsetsFile string // file mode: where to persist read offsets
 	StatsEvery  time.Duration
 }
@@ -65,6 +66,7 @@ func loadConfig() (Config, error) {
 		FlushInterval:  getDur("FLUSH_INTERVAL", 2*time.Second),
 		QueueLimit:     getInt("QUEUE_LIMIT", 200000),
 		GeoIPDB:        getEnv("GEOIP_DB", ""),
+		GeoIPURL:       getEnv("GEOIP_URL", ""),
 		OffsetsFile:    getEnv("OFFSETS_FILE", "/data/offsets.json"),
 		StatsEvery:     getDur("STATS_INTERVAL", 30*time.Second),
 	}
@@ -93,7 +95,7 @@ func main() {
 	defer cancel()
 
 	// GeoIP (optional): failures never block ingestion.
-	geo := newGeoResolver(cfg.GeoIPDB)
+	geo := newGeoResolver(cfg.GeoIPDB, cfg.GeoIPURL)
 
 	// Pipeline: sources -> rawLines -> parser workers -> rows -> batcher -> ClickHouse
 	rawLines := make(chan []byte, 4096)

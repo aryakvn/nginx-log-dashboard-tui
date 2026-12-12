@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,5 +79,19 @@ func TestFileSourceLinesAcrossReadsAndPolls(t *testing.T) {
 	saved := loadOffsets(cfg.OffsetsFile)[path]
 	if st, _ := os.Stat(path); saved.Offset != st.Size() {
 		t.Fatalf("saved offset %d, want file size %d", saved.Offset, st.Size())
+	}
+}
+
+func TestDownloadMMDBRejectsBadBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "<html>not a database</html>")
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "GeoLite2-Country.mmdb")
+	if err := downloadMMDB(path, srv.URL); err == nil {
+		t.Fatal("expected error for non-mmdb body")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file should not exist, stat err=%v", err)
 	}
 }

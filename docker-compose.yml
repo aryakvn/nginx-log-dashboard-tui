@@ -62,6 +62,7 @@ services:
       BATCH_SIZE: "${BATCH_SIZE:-1000}"
       FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
       GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
+      GEOIP_URL: ${GEOIP_URL-https://git.io/GeoLite2-Country.mmdb}   # fetched if GEOIP_DB is missing
     volumes:
       - collector-data:/data
     ports:
@@ -91,6 +92,7 @@ services:
       BATCH_SIZE: "${BATCH_SIZE:-1000}"
       FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
       GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
+      GEOIP_URL: ${GEOIP_URL-https://git.io/GeoLite2-Country.mmdb}   # fetched if GEOIP_DB is missing
     volumes:
       - collector-data:/data
       - ${NGINX_LOG_DIR:-/var/log/nginx}:/var/log/nginx:ro
