@@ -57,7 +57,7 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // Exec runs a statement (CREATE TABLE, ALTER, ...) and discards the result.
 func (c *Client) Exec(ctx context.Context, query string) error {
-	respBody, err := c.query(ctx, query, nil)
+	respBody, err := c.query(ctx, query, "", nil)
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func (c *Client) Exec(ctx context.Context, query string) error {
 // QueryRows runs a SELECT and returns one map per row (values as strings —
 // ClickHouse JSON renders numbers/strings alike; enough for a dashboard).
 func (c *Client) QueryRows(ctx context.Context, query string) ([]map[string]string, error) {
-	body, err := c.query(ctx, query+"\n FORMAT JSONEachRow", nil)
+	body, err := c.query(ctx, query+"\n FORMAT JSONEachRow", "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +101,9 @@ func (c *Client) QueryRows(ctx context.Context, query string) ([]map[string]stri
 
 // InsertJSONEachRow inserts pre-marshalled JSON rows (one per line).
 // It retries transient failures a few times; the collector handles bigger
-// backpressure (keeping and re-queuing the batch).
-func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]byte, retries int) error {
+// backpressure (keeping and re-queuing the batch). token identifies the batch:
+// repeating an insert with the same token stores its rows only once.
+func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]byte, token string, retries int) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -115,6 +116,9 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 		"INSERT INTO %s.%s FORMAT JSONEachRow",
 		quoteIdent(c.database), quoteIdent(table),
 	)
+	// The table is partitioned by day: without lifting the 100-partition cap,
+	// a batch of old log lines would be rejected on every retry.
+	params := "&max_partitions_per_insert_block=0&insert_deduplication_token=" + url.QueryEscape(token)
 	var lastErr error
 	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
@@ -124,7 +128,7 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		body, err := c.query(ctx, insert, payload.Bytes())
+		body, err := c.query(ctx, insert, params, payload.Bytes())
 		if err != nil {
 			lastErr = err
 			continue
@@ -135,12 +139,13 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 	return fmt.Errorf("insert after %d attempts: %w", retries+1, lastErr)
 }
 
-func (c *Client) query(ctx context.Context, query string, body []byte) (io.ReadCloser, error) {
+// query POSTs a statement; params is appended to the URL ("&name=value...").
+func (c *Client) query(ctx context.Context, query, params string, body []byte) (io.ReadCloser, error) {
 	u := c.baseURL + "/?database=" + url.QueryEscape(c.database) +
 		"&default_format=JSONEachRow" +
 		"&input_format_skip_unknown_fields=1" +
 		"&date_time_input_format=best_effort" +
-		"&wait_end_of_query=1"
+		"&wait_end_of_query=1" + params
 	// The statement travels in the body; for inserts the JSONEachRow rows
 	// are appended after the "INSERT ... FORMAT JSONEachRow" line.
 	payload := []byte(query)

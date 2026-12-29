@@ -29,6 +29,7 @@
     copytruncate
 
     # --- Style 2 (alternative): uncomment, and remove `copytruncate` above -
+    # (the group must match NGINX_LOG_GID in .env, or the collector cannot read)
     # create 0640 www-data adm
     # sharedscripts
     # postrotate

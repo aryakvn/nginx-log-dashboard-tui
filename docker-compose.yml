@@ -25,7 +25,11 @@ services:
         hard: 262144
     environment:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      # Required: with an empty password the image refuses every connection
+      # from other containers, so nothing would be ingested.
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
+      CLICKHOUSE_TABLE: ${CLICKHOUSE_TABLE:-logs}
       # Schema in clickhouse/init is applied automatically on FIRST start
       # (empty data volume).
     volumes:
@@ -59,8 +63,11 @@ services:
       CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      CLICKHOUSE_TABLE: ${CLICKHOUSE_TABLE:-logs}
       BATCH_SIZE: "${BATCH_SIZE:-1000}"
       FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
+      QUEUE_LIMIT: "${QUEUE_LIMIT:-200000}"
+      STATS_INTERVAL: ${STATS_INTERVAL:-30s}
       GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
       GEOIP_URL: ${GEOIP_URL-https://git.io/GeoLite2-Country.mmdb}   # fetched if GEOIP_DB is missing
     volumes:
@@ -80,6 +87,9 @@ services:
     profiles: ["file"]
     restart: unless-stopped
     entrypoint: ["/usr/local/bin/collector"]
+    # Group allowed to read the logs (4 = adm on Debian/Ubuntu and RHEL), so
+    # files rotated to mode 0640 stay readable for the unprivileged collector.
+    group_add: ["${NGINX_LOG_GID:-4}"]
     environment:
       COLLECTOR_MODE: file
       LOG_FILES: ${LOG_FILES:-/var/log/nginx/access.json}
@@ -89,8 +99,11 @@ services:
       CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      CLICKHOUSE_TABLE: ${CLICKHOUSE_TABLE:-logs}
       BATCH_SIZE: "${BATCH_SIZE:-1000}"
       FLUSH_INTERVAL: ${FLUSH_INTERVAL:-2s}
+      QUEUE_LIMIT: "${QUEUE_LIMIT:-200000}"
+      STATS_INTERVAL: ${STATS_INTERVAL:-30s}
       GEOIP_DB: /data/GeoLite2-Country.mmdb   # optional; file may be absent
       GEOIP_URL: ${GEOIP_URL-https://git.io/GeoLite2-Country.mmdb}   # fetched if GEOIP_DB is missing
     volumes:
@@ -113,7 +126,8 @@ services:
       CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-nginx}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
-      DASH_TZ: ${DASH_TZ:-UTC}          # hour-of-day display timezone
+      CLICKHOUSE_TABLE: ${CLICKHOUSE_TABLE:-logs}
+      DASH_TZ: ${DASH_TZ:-UTC}          # timezone of all times shown
       REFRESH_INTERVAL: ${REFRESH_INTERVAL:-5s}
     stdin_open: true
     tty: true
