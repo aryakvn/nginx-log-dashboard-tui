@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,6 +71,22 @@ type fileOffset struct {
 	Offset int64  `json:"offset"`
 	Inode  uint64 `json:"inode"`
 	Size   int64  `json:"size"`
+
+	// Hash of the first HeadLen bytes. It tells a file that was truncated and
+	// grew past Offset again from one that was only appended to.
+	Head    string `json:"head,omitempty"`
+	HeadLen int64  `json:"head_len,omitempty"`
+}
+
+const maxHeadLen = 1024
+
+func headHash(f *os.File, n int64) (string, error) {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, n), b); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 type offsetsMap map[string]fileOffset
@@ -106,7 +124,8 @@ func saveOffset(path string, st fileOffset, offsetsPath string) {
 
 // fileSource tails one log file, tolerating both rotation styles:
 //
-//	copytruncate: size shrinks below our offset -> restart from 0
+//	copytruncate: size shrinks below our offset, or the first bytes of the
+//	      file changed -> restart from 0
 //	create/rename (logrotate default): the inode at `path` changes
 //	      -> restart from 0 and keep tailing the new file
 //
@@ -129,6 +148,24 @@ func fileSource(ctx context.Context, path string, cfg Config, out chan<- []byte,
 
 	buf := make([]byte, 1<<20)
 
+	// Report an unreadable file once per distinct error, not on every poll.
+	lastErr := ""
+	readable := func(err error) bool {
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		if msg != lastErr {
+			if err != nil {
+				log.Printf("WARNING: cannot read log file, no lines are ingested from it: %v", err)
+			} else {
+				log.Printf("%s: readable again", path)
+			}
+			lastErr = msg
+		}
+		return err == nil
+	}
+
 	ticker := time.NewTicker(cfg.WatchInterval)
 	defer ticker.Stop()
 	saveTicker := time.NewTicker(10 * time.Second)
@@ -146,7 +183,8 @@ func fileSource(ctx context.Context, path string, cfg Config, out chan<- []byte,
 
 		st, err := os.Stat(path)
 		if err != nil {
-			continue // rotated away and not recreated yet
+			readable(err) // possibly rotated away and not recreated yet
+			continue
 		}
 		ino := inodeOf(st)
 		switch {
@@ -161,8 +199,19 @@ func fileSource(ctx context.Context, path string, cfg Config, out chan<- []byte,
 		}
 
 		f, err := os.Open(path)
-		if err != nil {
+		if !readable(err) {
 			continue
+		}
+		if cur.HeadLen > 0 {
+			head, err := headHash(f, cur.HeadLen)
+			if err != nil { // shrank since the Stat: the next poll sees it
+				f.Close()
+				continue
+			}
+			if head != cur.Head {
+				log.Printf("%s: content replaced, restarting from offset 0", path)
+				cur = fileOffset{Offset: 0, Inode: ino, Size: st.Size()}
+			}
 		}
 		if _, err := f.Seek(cur.Offset, io.SeekStart); err != nil {
 			f.Close()
@@ -214,10 +263,15 @@ func fileSource(ctx context.Context, path string, cfg Config, out chan<- []byte,
 				break readLoop
 			}
 		}
-		f.Close()
 
 		// No clamp to st.Size(): the file may have grown since the Stat.
 		cur.Offset += processed
+		if n := min(cur.Offset, maxHeadLen); n > cur.HeadLen {
+			if head, err := headHash(f, n); err == nil {
+				cur.Head, cur.HeadLen = head, n
+			}
+		}
+		f.Close()
 		cur.Inode = ino
 		cur.Size = st.Size()
 	}

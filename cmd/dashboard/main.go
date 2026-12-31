@@ -2,7 +2,7 @@
 // ClickHouse table collected by cmd/collector.
 //
 // One continuous page of panels. Controls: ↑/↓ j/k wheel scroll · PgUp/PgDn
-// space page · g/G top/end · ←/→ 1-7 time range · r refresh · p pause · q quit
+// space page · g/G top/end · ←/→ 1-7 time range · f traffic · r refresh · p pause · q quit
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata" // the runtime image has no zoneinfo; validates DASH_TZ
 	"unsafe"
 
 	"nginxloganalytics/internal/chclient"
@@ -101,15 +102,16 @@ var periods = []struct {
 	Label   string
 	Query   string // ClickHouse INTERVAL expression
 	Seconds int
-	Bucket  int // histogram bucket seconds (~100-170 bars)
+	Bucket  int // timeline bucket seconds (~100-170 bars)
+	Row     int // date histogram row seconds; day means a calendar day
 }{
-	{"15m", "15 MINUTE", 900, 10},
-	{"1h", "1 HOUR", 3600, 30},
-	{"6h", "6 HOUR", 6 * 3600, 180},
-	{"12h", "12 HOUR", 12 * 3600, 300},
-	{"24h", "1 DAY", 24 * 3600, 600},
-	{"7d", "7 DAY", 7 * 86400, 3600},
-	{"30d", "30 DAY", 30 * 86400, 6 * 3600},
+	{"15m", "15 MINUTE", 900, 10, 60},
+	{"1h", "1 HOUR", 3600, 30, 300},
+	{"6h", "6 HOUR", 6 * 3600, 180, 1800},
+	{"12h", "12 HOUR", 12 * 3600, 300, 3600},
+	{"24h", "1 DAY", 24 * 3600, 600, 3600},
+	{"7d", "7 DAY", 7 * day, 3600, day},
+	{"30d", "30 DAY", 30 * day, 6 * 3600, day},
 }
 
 const defaultPeriod = 1 // 1h
@@ -120,23 +122,26 @@ type app struct {
 	ch       *chclient.Client
 	db       string
 	table    string
-	tz       string // display timezone for hour-of-day (ClickHouse tz name)
-	period   int
-	scroll   int // first page line shown
-	viewH    int // page lines visible in the last render
+	tz       string // display timezone (ClickHouse tz name)
+	view     view   // selected; a.data.view is what the data shows
+	scroll   int    // first page line shown
+	viewH    int    // page lines visible in the last render
 	fetching bool
 	redraw   chan struct{}
 	paused   bool
 	lastErr  string
 	connOK   bool
 	updated  time.Time
-	refreshN int
 
 	data snapshot
 }
 
 func main() {
 	cfg := loadDashConfig()
+	if _, err := time.LoadLocation(cfg.TZ); err != nil { // would fail every refresh in ClickHouse
+		fmt.Fprintln(os.Stderr, "DASH_TZ:", err)
+		os.Exit(1)
+	}
 	ch := chclient.New(cfg.URL, cfg.Database, cfg.User, cfg.Password)
 
 	t, err := openTTY()
@@ -147,7 +152,7 @@ func main() {
 	defer t.restore()
 
 	forceRefresh := make(chan struct{}, 1)
-	a := &app{ch: ch, db: cfg.Database, table: cfg.Table, tz: cfg.TZ, period: defaultPeriod, redraw: forceRefresh}
+	a := &app{ch: ch, db: cfg.Database, table: cfg.Table, tz: cfg.TZ, view: view{period: defaultPeriod}, redraw: forceRefresh}
 	t.out.WriteString(ansiAltOn)
 	defer t.out.WriteString(ansiAltOff + "\n")
 
@@ -155,18 +160,21 @@ func main() {
 	resize := make(chan os.Signal, 1)
 	signal.Notify(resize, syscall.SIGWINCH)
 
-	keys := make(chan []byte, 8)
+	keys := make(chan string, 64)
 	go func() {
-		buf := make([]byte, 32)
+		buf := make([]byte, 1024)
+		var rest []byte
 		for {
 			n, err := os.Stdin.Read(buf)
 			if err != nil || n == 0 {
 				close(keys)
 				return
 			}
-			b := make([]byte, n)
-			copy(b, buf[:n])
-			keys <- b
+			var ks []string
+			ks, rest = splitKeys(append(rest, buf[:n]...))
+			for _, k := range ks {
+				keys <- k
+			}
 		}
 	}()
 
@@ -183,11 +191,11 @@ func main() {
 			w, h := t.size()
 			t.out.WriteString(ansiClearHome)
 			t.out.WriteString(a.render(w, h, cfg))
-		case b, ok := <-keys:
+		case k, ok := <-keys:
 			if !ok {
 				return
 			}
-			if quit := a.handleKeys(b, cfg, forceRefresh); quit {
+			if quit := a.handleKey(k, cfg, forceRefresh); quit {
 				return
 			}
 		case <-tick.C:
@@ -205,9 +213,35 @@ func main() {
 	}
 }
 
-// handleKeys processes a keypress; returns true to quit.
-func (a *app) handleKeys(b []byte, cfg dashConfig, force chan struct{}) bool {
-	s := string(b)
+// splitKeys cuts terminal input into single keys: one read can hold several
+// (key repeat, fast wheel). An escape sequence cut off by the end of the read
+// is returned as rest, to be prepended to the next one.
+func splitKeys(b []byte) (keys []string, rest []byte) {
+	for len(b) > 0 {
+		n := 1
+		if b[0] == 0x1b && len(b) > 1 {
+			n = 2
+			switch b[1] {
+			case '[': // CSI: parameters, then a final byte in @..~
+				for n < len(b) && (b[n] < 0x40 || b[n] > 0x7e) {
+					n++
+				}
+				n++
+			case 'O': // SS3: one more byte
+				n = 3
+			}
+		}
+		if n > len(b) {
+			return keys, append([]byte(nil), b...)
+		}
+		keys = append(keys, string(b[:n]))
+		b = b[n:]
+	}
+	return keys, nil
+}
+
+// handleKey processes one keypress; returns true to quit.
+func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch {
@@ -220,21 +254,24 @@ func (a *app) handleKeys(b []byte, cfg dashConfig, force chan struct{}) bool {
 	case s == "k" || s == "\x1b[A" || s == "\x1bOA":
 		a.scroll--
 	case s == " " || s == "\x1b[6~" || s == "\x06":
-		a.scroll += maxInt(a.viewH-2, 1)
+		a.scroll += max(a.viewH-2, 1)
 	case s == "b" || s == "\x1b[5~" || s == "\x02":
-		a.scroll -= maxInt(a.viewH-2, 1)
+		a.scroll -= max(a.viewH-2, 1)
 	case s == "g" || s == "\x1b[H" || s == "\x1b[1~":
 		a.scroll = 0
 	case s == "G" || s == "\x1b[F" || s == "\x1b[4~":
 		a.scroll = 1 << 30 // clamped by render
 	case len(s) == 1 && s[0] >= '1' && int(s[0]-'1') < len(periods):
-		a.period = int(s[0] - '1')
+		a.view.period = int(s[0] - '1')
 		go a.refresh(cfg)
 	case strings.Contains(s, "\x1b[C"): // right
-		a.period = (a.period + 1) % len(periods)
+		a.view.period = (a.view.period + 1) % len(periods)
 		go a.refresh(cfg)
 	case strings.Contains(s, "\x1b[D"): // left
-		a.period = (a.period + len(periods) - 1) % len(periods)
+		a.view.period = (a.view.period + len(periods) - 1) % len(periods)
+		go a.refresh(cfg)
+	case s == "f" || s == "F":
+		a.view.traffic = (a.view.traffic + 1) % len(traffics)
 		go a.refresh(cfg)
 	case s == "r" || s == "R":
 		go a.refresh(cfg)

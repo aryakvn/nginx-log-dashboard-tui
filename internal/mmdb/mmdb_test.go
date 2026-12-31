@@ -110,3 +110,28 @@ func TestGeoLiteCountry(t *testing.T) {
 		t.Errorf("IPv4-mapped lookup: got %q, err=%v; want GB", cc, err)
 	}
 }
+
+// The tests below use hand-built records, so they run without the databases.
+
+func mmdbString(s string) []byte { return append([]byte{2<<5 | byte(len(s))}, s...) }
+
+func TestPointerUsesAllThreeSizeBits(t *testing.T) {
+	const v = 1<<18 + 5 // needs the top bit of the 19-bit form
+	buf := make([]byte, v+2048+16)
+	buf[0], buf[1], buf[2] = 1<<5|1<<3|v>>16, v>>8&0xff, v&0xff
+	copy(buf[v+2048:], mmdbString("US"))
+	if got, err := (&decoder{buf: buf}).decode(0); err != nil || got != "US" {
+		t.Fatalf("got %#v, %v, want US", got, err)
+	}
+}
+
+func TestCountryFallsBackToRegisteredCountry(t *testing.T) {
+	buf := []byte{7<<5 | 1} // map with one pair
+	buf = append(buf, mmdbString("registered_country")...)
+	buf = append(buf, 7<<5|1)
+	buf = append(buf, mmdbString("iso_code")...)
+	buf = append(buf, mmdbString("DE")...)
+	if got, err := (&Reader{buf: buf}).countryCode(0); err != nil || got != "DE" {
+		t.Fatalf("got %q, %v, want DE", got, err)
+	}
+}

@@ -30,6 +30,10 @@ var uas = []string{
 	"Mozilla/5.0 (X11; Linux x86_64) Firefox/121.0",
 	"Googlebot/2.1 (+http://www.google.com/bot.html)",
 	"curl/8.4.0",
+	"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
+	"Mozilla/5.0 (iPad; CPU OS 12_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/12.1 Mobile/15E148 Safari/604.1",
+	"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)",
 }
 var methods = []string{"GET", "GET", "GET", "GET", "POST", "HEAD"}
 var statuses = []string{"200", "200", "200", "200", "200", "304", "301", "404", "500", "502", "403"}

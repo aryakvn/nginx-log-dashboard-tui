@@ -2,10 +2,3 @@ bin/
 *.tar.gz
 .git/
 internal/mmdb/testdata/
-
-# A copied tree can retain these files from fix-ingestion-and-dashboard-charts.
-# On main, render.go already defines the chart and country helpers.
-cmd/dashboard/charts.go
-cmd/dashboard/countries.go
-cmd/dashboard/iso3166.tab
-cmd/dashboard/useragent.go

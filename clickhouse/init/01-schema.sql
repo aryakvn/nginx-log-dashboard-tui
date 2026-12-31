@@ -10,7 +10,7 @@ CREATE DATABASE IF NOT EXISTS nginx;
 CREATE TABLE IF NOT EXISTS nginx.logs
 (
     ts              DateTime64(3, 'UTC')  -- request end time, UTC
-    , client_ip     String                -- real visitor (first public XFF entry, else remote_addr)
+    , client_ip     String                -- real visitor (first public XFF entry, else first valid one, else remote_addr)
     , cdn_ip        String                -- address nginx saw the connection from (CDN edge / LB)
     , country       LowCardinality(String) -- ISO-3166 alpha-2, '' or '--' when unknown (offline GeoIP)
     , method        LowCardinality(String)
@@ -35,7 +35,9 @@ PARTITION BY toYYYYMMDD(ts)
 ORDER BY (ts, client_ip)
 -- non_replicated_deduplication_window: a retried INSERT whose first attempt
 -- actually succeeded (e.g. timeout on the response) is dropped as a duplicate
--- block instead of doubling rows. Existing deployments:
+-- instead of doubling rows. The collector identifies each batch by an
+-- insert_deduplication_token (inserted_at differs per attempt, so the data
+-- itself never matches). Existing deployments:
 --   ALTER TABLE nginx.logs MODIFY SETTING non_replicated_deduplication_window = 100;
 SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 100;
 

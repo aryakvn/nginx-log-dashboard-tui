@@ -42,7 +42,7 @@ type Config struct {
 
 	BatchSize     int
 	FlushInterval time.Duration
-	QueueLimit    int
+	QueueLimit    int // udp mode: max rows queued during an outage
 
 	GeoIPDB     string // optional path to GeoLite2-Country.mmdb
 	GeoIPURL    string // downloaded to GeoIPDB on start when that file is missing
@@ -125,7 +125,7 @@ func main() {
 		parwg.Add(1)
 		go func() {
 			defer parwg.Done()
-			parserWorker(rawLines, rows, geo, stats)
+			parserWorker(rawLines, rows, geo, cfg.Mode == "udp", stats)
 		}()
 	}
 
@@ -187,8 +187,9 @@ func waitAndLog(ch *chclient.Client, cfg Config) {
 }
 
 // parserWorker runs until raw is closed; out is drained by the batcher until
-// it is closed in turn, so the blocking send cannot hang shutdown.
-func parserWorker(raw <-chan []byte, out chan<- *nginxlog.Row, geo *geoResolver, stats *Stats) {
+// it is closed in turn, so the blocking send cannot hang shutdown. live marks
+// a real-time source, whose timestamps must be close to now.
+func parserWorker(raw <-chan []byte, out chan<- *nginxlog.Row, geo *geoResolver, live bool, stats *Stats) {
 	for rawLine := range raw {
 		stats.received.Add(1)
 		row, err := nginxlog.Parse(nginxlog.StripSyslogPrefix(string(rawLine)), "")
@@ -196,9 +197,21 @@ func parserWorker(raw <-chan []byte, out chan<- *nginxlog.Row, geo *geoResolver,
 			stats.parseErrors.Add(1)
 			continue
 		}
+		if live {
+			fixLiveTS(row, time.Now())
+		}
 		row.Country = geo.countryOf(row.ClientIP)
 		out <- row
 		stats.parsed.Add(1)
+	}
+}
+
+// fixLiveTS replaces a timestamp more than a day away from now with now: UDP
+// packets arrive as they happen, so such a time is forged or a broken clock.
+func fixLiveTS(row *nginxlog.Row, now time.Time) {
+	t, err := time.Parse(nginxlog.TSLayout, row.TS)
+	if d := now.Sub(t); err != nil || d > 24*time.Hour || d < -24*time.Hour {
+		row.TS = now.UTC().Format(nginxlog.TSLayout)
 	}
 }
 

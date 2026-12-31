@@ -221,7 +221,7 @@ func (r *Reader) record(node uint32, bit bool) uint32 {
 // materialising sibling fields.
 func (r *Reader) countryCode(dataOffset int) (string, error) {
 	v, err := r.lookupPath(dataOffset, "country", "iso_code")
-	if err != nil {
+	if err != nil && err != ErrNoCountry {
 		return "", err
 	}
 	if s, ok := v.(string); ok && s != "" {
@@ -294,14 +294,14 @@ func (d *decoder) decode(offset int) (any, error) {
 			if pos+2 > len(d.buf) {
 				return nil, errors.New("mmdb: truncated pointer")
 			}
-			value = (size&0x3)<<16 | int(d.buf[pos])<<8 | int(d.buf[pos+1])
+			value = (size&0x7)<<16 | int(d.buf[pos])<<8 | int(d.buf[pos+1])
 			value += 2048
 			pos += 2
 		case 2:
 			if pos+3 > len(d.buf) {
 				return nil, errors.New("mmdb: truncated pointer")
 			}
-			value = (size&0x3)<<24 | int(d.buf[pos])<<16 | int(d.buf[pos+1])<<8 | int(d.buf[pos+2])
+			value = (size&0x7)<<24 | int(d.buf[pos])<<16 | int(d.buf[pos+1])<<8 | int(d.buf[pos+2])
 			value += 526336
 			pos += 3
 		default:

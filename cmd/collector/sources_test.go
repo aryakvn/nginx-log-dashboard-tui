@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,5 +95,56 @@ func TestDownloadMMDBRejectsBadBody(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("file should not exist, stat err=%v", err)
+	}
+}
+
+// runFileSource tails path for a moment, like a collector that is then stopped.
+func runFileSource(path string, cfg Config) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out := make(chan []byte, 1000)
+	fileSource(ctx, path, cfg, out, newStats())
+	return len(out)
+}
+
+// copytruncate while the collector is down, and the file outgrew the old offset.
+func TestFileSourceTruncatedAndRegrown(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.json")
+	cfg := Config{WatchInterval: 10 * time.Millisecond, StartFromBegin: true, OffsetsFile: filepath.Join(dir, "offsets.json")}
+	write := func(s string) {
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(strings.Repeat("old\n", 10))
+	if n := runFileSource(path, cfg); n != 10 {
+		t.Fatalf("first run read %d lines, want 10", n)
+	}
+	write(strings.Repeat("old\n", 15)) // plain append: only the new lines
+	if n := runFileSource(path, cfg); n != 5 {
+		t.Fatalf("after append read %d lines, want 5", n)
+	}
+	write(strings.Repeat("new\n", 30))
+	if n := runFileSource(path, cfg); n != 30 {
+		t.Fatalf("after rotation read %d lines, want 30", n)
+	}
+}
+
+func TestFileSourceReportsUnreadableFile(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.json")
+	if err := os.WriteFile(path, []byte("x\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	runFileSource(path, Config{WatchInterval: 10 * time.Millisecond, StartFromBegin: true, OffsetsFile: filepath.Join(dir, "offsets.json")})
+	if n := strings.Count(buf.String(), "permission denied"); n != 1 {
+		t.Fatalf("want exactly one warning, got %d:\n%s", n, buf.String())
 	}
 }

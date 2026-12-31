@@ -31,9 +31,12 @@ type Raw struct {
 	Scheme               string `json:"scheme"`
 }
 
+// TSLayout is the format of Row.TS (always UTC).
+const TSLayout = "2006-01-02 15:04:05.000"
+
 // Row is one ClickHouse row. Field names/tags match the nginx.logs columns.
 type Row struct {
-	TS              string  `json:"ts"` // UTC, "2006-01-02 15:04:05.000"
+	TS              string  `json:"ts"` // UTC, see TSLayout
 	ClientIP        string  `json:"client_ip"`
 	CDNIP           string  `json:"cdn_ip"`
 	Country         string  `json:"country"`
@@ -102,12 +105,12 @@ func Parse(line string, country string) (*Row, error) {
 	if !ok {
 		t = time.Now()
 	}
-	r.TS = t.UTC().Format("2006-01-02 15:04:05.000")
+	r.TS = t.UTC().Format(TSLayout)
 
 	// Client resolution (CDN-aware):
 	//   1. first PUBLIC IP in X-Forwarded-For (the CDN sets it to
 	//      "client, proxy1, proxy2" — the leftmost public entry is the visitor)
-	//   2. otherwise the first XFF entry (e.g. an internal LB you trust)
+	//   2. otherwise the first valid XFF address (e.g. an internal LB you trust)
 	//   3. otherwise $remote_addr (no CDN in the path)
 	r.ClientIP = resolveClientIP(raw.XForwardedFor, raw.RemoteAddr)
 
@@ -123,14 +126,19 @@ func Parse(line string, country string) (*Row, error) {
 // resolveClientIP implements the XFF precedence described in Parse.
 func resolveClientIP(xff, remote string) string {
 	if xff != "" && xff != "-" {
-		parts := strings.Split(xff, ",")
-		for _, p := range parts {
-			ip := strings.TrimSpace(p)
-			if addr, err := netip.ParseAddr(ip); err == nil && IsPublic(addr) {
-				return ip
+		first := ""
+		for _, p := range strings.Split(xff, ",") {
+			addr, ok := parseXFFAddr(strings.TrimSpace(p))
+			if !ok {
+				continue
+			}
+			if IsPublic(addr) {
+				return addr.String()
+			}
+			if first == "" {
+				first = addr.String()
 			}
 		}
-		first := strings.TrimSpace(parts[0])
 		if first != "" {
 			return first
 		}
@@ -139,6 +147,20 @@ func resolveClientIP(xff, remote string) string {
 		return "-"
 	}
 	return remote
+}
+
+// parseXFFAddr accepts "ip", "[ipv6]" and the "ip:port" form some proxies send.
+// The zone is dropped: it is free text in a client-controlled header.
+func parseXFFAddr(s string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(strings.Trim(s, "[]"))
+	if err != nil {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		addr = ap.Addr()
+	}
+	return addr.WithZone("").Unmap(), true
 }
 
 // splitRequest splits the $request variable; "-" (no request line) yields

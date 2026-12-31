@@ -135,3 +135,21 @@ func TestIsPublic(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveClientIP(t *testing.T) {
+	for xff, want := range map[string]string{
+		"8.8.8.8:51234":                   "8.8.8.8",
+		"[2001:4860:4860::8888]:443":      "2001:4860:4860::8888",
+		"[2001:4860:4860::8888], 1.1.1.1": "2001:4860:4860::8888",
+		"unknown, 8.8.8.8":                "8.8.8.8",
+		"unknown, 10.0.0.9":               "10.0.0.9",
+		"::ffff:8.8.8.8":                  "8.8.8.8",
+		"2001:4860:4860::8888%<x>":        "2001:4860:4860::8888",
+		"<garbage>":                       "9.9.9.9",
+		"-":                               "9.9.9.9",
+	} {
+		if got := resolveClientIP(xff, "9.9.9.9"); got != want {
+			t.Errorf("resolveClientIP(%q) = %q, want %q", xff, got, want)
+		}
+	}
+}
