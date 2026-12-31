@@ -82,6 +82,16 @@ func loadConfig() (Config, error) {
 	return c, nil
 }
 
+// item is one log line on its way through the pipeline. row stays nil for a
+// line that is skipped. In file mode path and pos say how far that file is
+// done once this item and all before it are stored.
+type item struct {
+	line []byte
+	row  *nginxlog.Row
+	path string
+	pos  fileOffset
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	cfg, err := loadConfig()
@@ -94,12 +104,13 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// GeoIP (optional): failures never block ingestion.
-	geo := newGeoResolver(cfg.GeoIPDB, cfg.GeoIPURL)
+	// GeoIP (optional): a failure only leaves country empty. A missing database
+	// is downloaded first in file mode; UDP packets would be lost meanwhile.
+	geo := newGeoResolver(cfg.GeoIPDB, cfg.GeoIPURL, cfg.Mode == "udp")
 
 	// Pipeline: sources -> rawLines -> parser workers -> rows -> batcher -> ClickHouse
-	rawLines := make(chan []byte, 4096)
-	rows := make(chan *nginxlog.Row, 4096)
+	rawLines := make(chan item, 4096)
+	rows := make(chan item, 4096)
 	stats := newStats()
 
 	var srcwg sync.WaitGroup
@@ -108,20 +119,24 @@ func main() {
 		srcwg.Add(1)
 		go func() {
 			defer srcwg.Done()
-			udpSource(ctx, cfg.Listen, rawLines, stats)
+			udpSource(ctx, cfg.Listen, rawLines)
 		}()
 	case "file":
 		for _, f := range cfg.Files {
 			srcwg.Add(1)
 			go func(path string) {
 				defer srcwg.Done()
-				fileSource(ctx, path, cfg, rawLines, stats)
+				fileSource(ctx, path, cfg, rawLines)
 			}(f)
 		}
 	}
 
+	parsers := 4
+	if cfg.Mode == "file" {
+		parsers = 1 // file positions must reach the batcher in order
+	}
 	var parwg sync.WaitGroup
-	for i := 0; i < 4; i++ {
+	for i := 0; i < parsers; i++ {
 		parwg.Add(1)
 		go func() {
 			defer parwg.Done()
@@ -162,7 +177,7 @@ func main() {
 	<-sig
 	log.Print("shutdown signal received, draining...")
 	// Stop sources, then drain the channels stage by stage so no buffered
-	// line is lost (file offsets already point past them).
+	// line is lost.
 	cancel()
 	srcwg.Wait()
 	close(rawLines)
@@ -189,19 +204,26 @@ func waitAndLog(ch *chclient.Client, cfg Config) {
 // parserWorker runs until raw is closed; out is drained by the batcher until
 // it is closed in turn, so the blocking send cannot hang shutdown. live marks
 // a real-time source, whose timestamps must be close to now.
-func parserWorker(raw <-chan []byte, out chan<- *nginxlog.Row, geo *geoResolver, live bool, stats *Stats) {
-	for rawLine := range raw {
+func parserWorker(raw <-chan item, out chan<- item, geo *geoResolver, live bool, stats *Stats) {
+	for it := range raw {
+		if len(it.line) == 0 { // blank line in a file: only its position counts
+			out <- it
+			continue
+		}
 		stats.received.Add(1)
-		row, err := nginxlog.Parse(nginxlog.StripSyslogPrefix(string(rawLine)), "")
+		row, err := nginxlog.Parse(nginxlog.StripSyslogPrefix(string(it.line)))
+		it.line = nil
 		if err != nil {
 			stats.parseErrors.Add(1)
+			out <- it
 			continue
 		}
 		if live {
 			fixLiveTS(row, time.Now())
 		}
 		row.Country = geo.countryOf(row.ClientIP)
-		out <- row
+		it.row = row
+		out <- it
 		stats.parsed.Add(1)
 	}
 }

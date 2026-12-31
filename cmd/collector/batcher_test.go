@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,9 @@ type fakeCH struct {
 func newFakeCH(t *testing.T) *fakeCH {
 	f := &fakeCH{stored: map[string]int{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ping" {
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -56,9 +60,18 @@ func (f *fakeCH) total() (n int) {
 	return n
 }
 
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
+}
+
 // startBatcher returns the rows channel and a function that shuts down like main.
-func startBatcher(f *fakeCH, cfg Config, stats *Stats) (chan *nginxlog.Row, func()) {
-	rows := make(chan *nginxlog.Row)
+func startBatcher(f *fakeCH, cfg Config, stats *Stats) (chan item, func()) {
+	rows := make(chan item)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -69,11 +82,11 @@ func startBatcher(f *fakeCH, cfg Config, stats *Stats) (chan *nginxlog.Row, func
 }
 
 // push sends up to n rows and returns how many were accepted before the timeout.
-func push(rows chan<- *nginxlog.Row, n int, timeout time.Duration) int {
+func push(rows chan<- item, n int, timeout time.Duration) int {
 	end := time.After(timeout)
 	for i := 0; i < n; i++ {
 		select {
-		case rows <- &nginxlog.Row{TS: "2026-12-08 10:00:00.000"}:
+		case rows <- item{row: &nginxlog.Row{TS: "2026-12-08 10:00:00.000"}}:
 		case <-end:
 			return i
 		}
@@ -122,7 +135,7 @@ func TestBatcherFileShutdownWhilePaused(t *testing.T) {
 	t.Parallel()
 	f, stats := newFakeCH(t), newStats()
 	f.down = true
-	rows := make(chan *nginxlog.Row)
+	rows := make(chan item)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -157,6 +170,30 @@ func TestBatcherRetryKeepsToken(t *testing.T) {
 	if f.total() != 25 || stats.inserted.Load() != 25 || stats.flushErrors.Load() == 0 {
 		t.Fatalf("stored %d inserted %d flush_errors %d, want 25, 25, >0", f.total(), stats.inserted.Load(), stats.flushErrors.Load())
 	}
+}
+
+// Positions are saved only when all rows before them are stored; skipped lines
+// count as done.
+func TestBatcherSavesPositionAfterInsert(t *testing.T) {
+	t.Parallel()
+	f, stats := newFakeCH(t), newStats()
+	f.down = true
+	cfg := Config{Mode: "file", BatchSize: 2, FlushInterval: 10 * time.Millisecond, OffsetsFile: filepath.Join(t.TempDir(), "offsets.json")}
+	saved := func() int64 { return loadOffsets(cfg.OffsetsFile)["a"].Offset }
+	rows, stop := startBatcher(f, cfg, stats)
+	defer func() { stop() }()
+
+	rows <- item{path: "a", pos: fileOffset{Offset: 5}} // skipped, nothing pending before it
+	waitFor(t, "position of a skipped line", func() bool { return saved() == 5 })
+
+	rows <- item{path: "a", pos: fileOffset{Offset: 10}, row: &nginxlog.Row{}}
+	rows <- item{path: "a", pos: fileOffset{Offset: 15}}
+	waitFor(t, "failed insert", func() (tried bool) { f.set(func() { tried = f.attempts > 1 }); return })
+	if saved() != 5 {
+		t.Fatalf("saved %d before the row was stored", saved())
+	}
+	f.set(func() { f.down = false })
+	waitFor(t, "position after the insert", func() bool { return saved() == 15 })
 }
 
 func TestFixLiveTS(t *testing.T) {

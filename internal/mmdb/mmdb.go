@@ -59,7 +59,7 @@ func Parse(buf []byte) (*Reader, error) {
 	metaStart := idx + len(metadataMarker)
 
 	dec := &decoder{buf: buf, base: metaStart}
-	meta, err := dec.decode(metaStart)
+	meta, err := dec.decode(metaStart, 0)
 	if err != nil {
 		return nil, fmt.Errorf("mmdb: decoding metadata: %w", err)
 	}
@@ -99,14 +99,17 @@ func (r *Reader) DatabaseType() string { return r.databaseType }
 
 // Lookup returns the full data record for ip, or ErrNotFound.
 func (r *Reader) Lookup(ip netip.Addr) (any, error) {
-	rec, _, err := r.lookup(ip)
-	return rec, err
+	off, err := r.lookup(ip)
+	if err != nil {
+		return nil, err
+	}
+	return r.decodeAt(off)
 }
 
-// lookup walks the tree and returns the record plus its data-section offset.
-func (r *Reader) lookup(ip netip.Addr) (any, int, error) {
+// lookup walks the tree and returns the absolute file offset of the record.
+func (r *Reader) lookup(ip netip.Addr) (int, error) {
 	if !ip.IsValid() {
-		return nil, 0, ErrNotFound
+		return 0, ErrNotFound
 	}
 	ip = ip.Unmap()
 
@@ -115,7 +118,7 @@ func (r *Reader) lookup(ip netip.Addr) (any, int, error) {
 	n := 0
 	if r.ipVersion == 4 {
 		if !ip.Is4() {
-			return nil, 0, ErrNotFound
+			return 0, ErrNotFound
 		}
 		b4 := ip.As4()
 		for _, b := range b4 {
@@ -153,11 +156,11 @@ func (r *Reader) lookup(ip netip.Addr) (any, int, error) {
 	node := uint32(0)
 	for i := 0; i < n; i++ {
 		if node >= r.nodeCount {
-			return nil, 0, ErrNotFound // reached an empty branch before the data
+			return 0, ErrNotFound // reached an empty branch before the data
 		}
 		rec := r.record(node, bits[i])
 		if rec == r.nodeCount {
-			return nil, 0, ErrNotFound
+			return 0, ErrNotFound
 		}
 		if rec > r.nodeCount {
 			// Record values are relative to the end of the search tree:
@@ -166,24 +169,19 @@ func (r *Reader) lookup(ip netip.Addr) (any, int, error) {
 			// otherwise the data offset, relative to the data section start
 			rel := int(rec - r.nodeCount)
 			if rel < 16 {
-				return nil, 0, ErrNotFound
+				return 0, ErrNotFound
 			}
-			off := rel - 16
-			v, err := r.decodeAt(r.dataStart + off)
-			if err != nil {
-				return nil, 0, err
-			}
-			return v, r.dataStart + off, nil
+			return r.dataStart + rel - 16, nil
 		}
 		node = rec
 	}
-	return nil, 0, ErrNotFound
+	return 0, ErrNotFound
 }
 
 // LookupCountry returns the two-letter ISO-3166 country code for ip
 // (see Lookup for how IPv4-in-IPv6 trees are handled).
 func (r *Reader) LookupCountry(ip netip.Addr) (string, error) {
-	_, off, err := r.lookup(ip)
+	off, err := r.lookup(ip)
 	if err != nil {
 		return "", err
 	}
@@ -217,52 +215,39 @@ func (r *Reader) record(node uint32, bit bool) uint32 {
 	}
 }
 
-// countryCode walks a data record and extracts country.iso_code without
-// materialising sibling fields.
+// countryCode decodes the data record once and extracts country.iso_code.
 func (r *Reader) countryCode(dataOffset int) (string, error) {
-	v, err := r.lookupPath(dataOffset, "country", "iso_code")
-	if err != nil && err != ErrNoCountry {
+	v, err := r.decodeAt(dataOffset)
+	if err != nil {
 		return "", err
 	}
-	if s, ok := v.(string); ok && s != "" {
-		return s, nil
-	}
+	rec, _ := v.(map[string]any)
 	// GeoLite2-City keeps country.iso_code too, but fall back to the
 	// registered_country used for anonymously-proxied ranges.
-	if v2, err2 := r.lookupPath(dataOffset, "registered_country", "iso_code"); err2 == nil {
-		if s, ok := v2.(string); ok && s != "" {
+	for _, key := range []string{"country", "registered_country"} {
+		m, _ := rec[key].(map[string]any)
+		if s, _ := m["iso_code"].(string); s != "" {
 			return s, nil
 		}
 	}
 	return "", ErrNoCountry
 }
 
-// lookupPath descends nested maps following keys, resolving pointers on the way.
-func (r *Reader) lookupPath(offset int, keys ...string) (any, error) {
-	v, err := r.decodeAt(offset)
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range keys {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return nil, ErrNoCountry
-		}
-		v, ok = m[key]
-		if !ok {
-			return nil, ErrNoCountry
-		}
-	}
-	return v, nil
-}
-
 // decodeAt decodes the record at an absolute file offset.
 func (r *Reader) decodeAt(offset int) (any, error) {
 	dec := &decoder{buf: r.buf, base: r.dataStart}
-	return dec.decode(offset)
+	return dec.decode(offset, 0)
 }
 
 // ---------------------------------------------------------------- decoder ---
+
+// maxDepth bounds the nesting of maps, arrays and pointers. A corrupt file can
+// hold a pointer cycle, and a stack overflow is fatal in Go.
+const maxDepth = 32
+
+// maxPrealloc caps the capacity reserved for a map or array whose size field
+// has not been checked against the data yet.
+const maxPrealloc = 64
 
 type decoder struct {
 	buf     []byte
@@ -270,7 +255,10 @@ type decoder struct {
 	lastLen int // bytes consumed by the record last decoded
 }
 
-func (d *decoder) decode(offset int) (any, error) {
+func (d *decoder) decode(offset, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("mmdb: data nested deeper than %d levels", maxDepth)
+	}
 	d.lastLen = 0
 	if offset < 0 || offset >= len(d.buf) {
 		return nil, fmt.Errorf("mmdb: offset %d out of range", offset)
@@ -312,7 +300,7 @@ func (d *decoder) decode(offset int) (any, error) {
 			pos += 4
 		}
 		d.lastLen = pos - offset
-		v, err := d.decode(d.base + value)
+		v, err := d.decode(d.base+value, depth+1)
 		d.lastLen = pos - offset // the recursive call clobbers it
 		return v, err
 	}
@@ -381,14 +369,14 @@ func (d *decoder) decode(offset int) (any, error) {
 	case 6: // uint32
 		return d.readUint(pos, size, offset)
 	case 7: // map
-		out := make(map[string]any, size)
+		out := make(map[string]any, min(size, maxPrealloc))
 		for i := 0; i < size; i++ {
-			k, err := d.decode(pos)
+			k, err := d.decode(pos, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			pos += d.lastLen
-			v, err := d.decode(pos)
+			v, err := d.decode(pos, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -412,9 +400,9 @@ func (d *decoder) decode(offset int) (any, error) {
 	case 10: // uint128
 		return d.readUint(pos, size, offset)
 	case 11: // array
-		out := make([]any, 0, size)
+		out := make([]any, 0, min(size, maxPrealloc))
 		for i := 0; i < size; i++ {
-			v, err := d.decode(pos)
+			v, err := d.decode(pos, depth+1)
 			if err != nil {
 				return nil, err
 			}

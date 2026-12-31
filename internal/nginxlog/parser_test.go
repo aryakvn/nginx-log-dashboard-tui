@@ -8,7 +8,7 @@ import (
 const sampleLine = `{"time":"2026-12-08T14:23:05+03:00","remote_addr":"203.0.113.7","x_forwarded_for":"198.51.100.42, 203.0.113.7, 10.0.0.1","request":"GET /index.html?utm=x HTTP/2.0","status":"200","body_bytes_sent":"5124","request_length":"431","request_time":"0.123","upstream_response_time":"0.010, 0.101","upstream_connect_time":"0.002, 0.005","upstream_cache_status":"MISS","http_host":"example.com","http_referer":"https://google.com/","http_user_agent":"Mozilla/5.0 (X11; Linux x86_64)","server_name":"example.com","scheme":"https"}`
 
 func TestParseFull(t *testing.T) {
-	row, err := Parse(sampleLine, "US")
+	row, err := Parse(sampleLine)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestParseFull(t *testing.T) {
 
 func TestParseNoXFF(t *testing.T) {
 	line := `{"time":"2026-12-08T14:23:05Z","remote_addr":"8.8.8.8","x_forwarded_for":"-","request":"POST /api/v1 HTTP/1.1","status":"500","body_bytes_sent":"0","request_length":"100","request_time":"-","upstream_response_time":"-","upstream_connect_time":"-","upstream_cache_status":"-","http_host":"-","http_referer":"-","http_user_agent":"-","server_name":"-","scheme":"http"}`
-	row, err := Parse(line, "")
+	row, err := Parse(line)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestParseNoXFF(t *testing.T) {
 func TestParsePrivateXFFFallback(t *testing.T) {
 	// XFF only has private IPs (internal LB), no public entry: use first entry.
 	line := `{"time":"2026-12-08T00:00:00+00:00","remote_addr":"192.168.1.1","x_forwarded_for":"10.0.0.9, 172.16.0.5","request":"GET / HTTP/1.1","status":"200","body_bytes_sent":"1","request_length":"1","request_time":"0","upstream_response_time":"-","upstream_connect_time":"-","upstream_cache_status":"-","http_host":"h","http_referer":"-","http_user_agent":"-","server_name":"-","scheme":"http"}`
-	row, err := Parse(line, "")
+	row, err := Parse(line)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,15 +84,15 @@ func TestSyslogPrefix(t *testing.T) {
 }
 
 func TestBadLines(t *testing.T) {
-	if _, err := Parse("", ""); err == nil {
+	if _, err := Parse(""); err == nil {
 		t.Error("empty line must error")
 	}
-	if _, err := Parse("not json at all", ""); err == nil {
+	if _, err := Parse("not json at all"); err == nil {
 		t.Error("non-JSON must error")
 	}
 	// truncated request "-": tolerated
 	line := `{"time":"-","remote_addr":"-","x_forwarded_for":"-","request":"-","status":"400","body_bytes_sent":"163","request_length":"0","request_time":"0.000","upstream_response_time":"-","upstream_connect_time":"-","upstream_cache_status":"-","http_host":"-","http_referer":"-","http_user_agent":"-","server_name":"-","scheme":"http"}`
-	row, err := Parse(line, "")
+	row, err := Parse(line)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,5 +151,34 @@ func TestResolveClientIP(t *testing.T) {
 		if got := resolveClientIP(xff, "9.9.9.9"); got != want {
 			t.Errorf("resolveClientIP(%q) = %q, want %q", xff, got, want)
 		}
+	}
+}
+
+func TestParseDurationList(t *testing.T) {
+	for s, want := range map[string]float32{
+		"0.010, 0.203":         0.203,
+		"0.001 : 0.001":        0.001,
+		"0.010 : 0.203":        0.203,
+		"0.010, 0.020 : 0.203": 0.203,
+		"0.300, 0.020 : 0.203": 0.3,
+		"- : 0.203":            0.203,
+		"0.010, - : -":         0.01,
+		"- : -":                0,
+		"-":                    0,
+		"":                     0,
+	} {
+		if got := parseDurationList(s); got != want {
+			t.Errorf("parseDurationList(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestParseLargeRequestLength(t *testing.T) {
+	row, err := Parse(`{"request_length":"5368709120"}`) // 5 GiB, does not fit in 32 bits
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.RequestLength != 5368709120 {
+		t.Errorf("request_length = %d, want 5368709120", row.RequestLength)
 	}
 }

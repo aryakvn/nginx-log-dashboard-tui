@@ -100,13 +100,6 @@ func main() {
 	fmt.Fprintf(os.Stderr, "sent %d lines in %s\n", sent, time.Since(start).Round(time.Second))
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func genLine() string {
 	status := statuses[rand.Intn(len(statuses))] //nolint:gosec
 	rt := rand.Float64() * 0.8                   //nolint:gosec

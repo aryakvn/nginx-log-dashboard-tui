@@ -45,7 +45,7 @@ type Row struct {
 	Protocol        string  `json:"protocol"`
 	Status          uint16  `json:"status"`
 	Bytes           uint64  `json:"bytes"`
-	RequestLength   uint32  `json:"request_length"`
+	RequestLength   uint64  `json:"request_length"`
 	RequestTime     float32 `json:"request_time"`     // nginx total handling time
 	UpstreamTime    float32 `json:"upstream_time"`    // max upstream_response_time
 	UpstreamConnect float32 `json:"upstream_connect"` // max upstream_connect_time
@@ -72,9 +72,8 @@ func StripSyslogPrefix(line string) string {
 	return line
 }
 
-// Parse converts one raw line into a Row. country comes from the caller's
-// GeoIP resolver ("" if the database is absent or the IP is not public).
-func Parse(line string, country string) (*Row, error) {
+// Parse converts one raw line into a Row. The caller fills in Country.
+func Parse(line string) (*Row, error) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return nil, fmt.Errorf("empty line")
@@ -92,10 +91,9 @@ func Parse(line string, country string) (*Row, error) {
 		Host:          raw.HTTPHost,
 		ServerName:    raw.ServerName,
 		Scheme:        dash(raw.Scheme),
-		Country:       country,
 		Status:        uint16(parseUint(raw.Status)),
 		Bytes:         parseUint(raw.BodyBytesSent),
-		RequestLength: uint32(parseUint(raw.RequestLength)),
+		RequestLength: parseUint(raw.RequestLength),
 	}
 
 	// Timestamps: nginx $time_iso8601 is RFC3339-ish; normalise to UTC.
@@ -200,12 +198,13 @@ func parseTime(s string) (time.Time, bool) {
 
 // parseDurationList handles multi-upstream values like "0.010, 0.203" (the
 // time of the slowest hop is what an admin cares about) and "-" (no upstream).
+// After an internal redirect nginx separates the upstream groups with " : ".
 func parseDurationList(s string) float32 {
 	if s == "" || s == "-" {
 		return 0
 	}
 	var max float64
-	for _, part := range strings.Split(s, ",") {
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ':' }) {
 		if v, err := strconv.ParseFloat(strings.TrimSpace(part), 64); err == nil && v > max {
 			max = v
 		}
