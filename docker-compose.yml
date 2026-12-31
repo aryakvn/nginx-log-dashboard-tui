@@ -16,7 +16,7 @@ name: nginx-log-analytics
 services:
   # ------------------------------------------------------------------------ 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.8-alpine
+    image: clickhouse/clickhouse-server:26.8-alpine
     hostname: clickhouse
     restart: unless-stopped
     ulimits:
@@ -35,8 +35,9 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
-      # Optional tuning: uncomment and edit clickhouse/conf/override.xml
-      # - ./clickhouse/conf:/etc/clickhouse-server/config.d:ro
+      # Expiry for ClickHouse's own logs. Mount single files only: a directory
+      # here would hide the image's docker_related_config.xml (listen_host).
+      - ./clickhouse/config/system-log-ttl.xml:/etc/clickhouse-server/config.d/system-log-ttl.xml:ro
     ports:
       # Keep the HTTP interface bound to localhost only — do not expose the
       # database to the network. The dashboard/collector talk over the
@@ -55,6 +56,7 @@ services:
     image: nginx-log-analytics:latest
     profiles: ["udp"]
     restart: unless-stopped
+    stop_grace_period: 40s   # the final flush can take 30 s; Docker's default is 10 s
     entrypoint: ["/usr/local/bin/collector"]
     environment:
       COLLECTOR_MODE: udp
@@ -86,6 +88,7 @@ services:
     image: nginx-log-analytics:latest
     profiles: ["file"]
     restart: unless-stopped
+    stop_grace_period: 40s   # the final flush can take 30 s; Docker's default is 10 s
     entrypoint: ["/usr/local/bin/collector"]
     # Group allowed to read the logs (4 = adm on Debian/Ubuntu and RHEL), so
     # files rotated to mode 0640 stay readable for the unprivileged collector.

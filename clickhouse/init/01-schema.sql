@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS nginx.logs
     , protocol      LowCardinality(String)
     , status        UInt16
     , bytes         UInt64                -- body_bytes_sent
-    , request_length UInt32
+    , request_length UInt64
     , request_time  Float32               -- nginx total request handling time, seconds
     , upstream_time Float32               -- slowest upstream_response_time hop, 0 = served directly
     , upstream_connect Float32            -- slowest upstream_connect_time hop
@@ -39,6 +39,9 @@ ORDER BY (ts, client_ip)
 -- insert_deduplication_token (inserted_at differs per attempt, so the data
 -- itself never matches). Existing deployments:
 --   ALTER TABLE nginx.logs MODIFY SETTING non_replicated_deduplication_window = 100;
+-- request_length was UInt32, which wraps silently at 4 GiB (a 5 GiB upload is
+-- stored as 1 GiB). Existing deployments:
+--   ALTER TABLE nginx.logs MODIFY COLUMN request_length UInt64;
 SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 100;
 
 -- Retention: FOREVER by default (user choice).

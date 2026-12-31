@@ -6,7 +6,7 @@
 #
 #   docker build -t nginx-log-analytics .
 #
-FROM golang:1.22-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY cmd/ cmd/
@@ -16,7 +16,7 @@ RUN go build -ldflags "-s -w" -o /out/collector ./cmd/collector \
  && go build -ldflags "-s -w" -o /out/dashboard ./cmd/dashboard \
  && go build -ldflags "-s -w" -o /out/loggen ./cmd/loggen
 
-FROM alpine:3.20
+FROM alpine:3.25
 RUN adduser -D -u 10001 collector
 COPY --from=build /out/collector /out/dashboard /out/loggen /usr/local/bin/
 # Data dir for offsets + GeoIP database (mount volumes here)

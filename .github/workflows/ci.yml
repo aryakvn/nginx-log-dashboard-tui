@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call: # release.yml runs the same checks first
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      CLICKHOUSE_PASSWORD: ci # for docker-compose.yml
+      CLICKHOUSE_TEST_URL: http://127.0.0.1:8123
+      CLICKHOUSE_TEST_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false # no modules, so there is no go.sum to key a cache on
+
+      # Not a service container: those start before checkout, so they cannot mount
+      # the schema. The port only answers from outside once the init scripts are done.
+      - name: Start ClickHouse with the schema
+        run: |
+          docker compose up -d clickhouse
+          curl -sS --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:8123/ping
+
+      - run: go vet ./...
+      - name: gofmt
+        run: |
+          gofmt -d .
+          test -z "$(gofmt -l .)"
+      - run: go test ./...
+
+      - name: ClickHouse logs
+        if: failure()
+        run: docker compose logs clickhouse

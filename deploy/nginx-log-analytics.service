@@ -1,0 +1,23 @@
+# systemd unit for the compose stack (UDP mode). Install:
+#   cp deploy/nginx-log-analytics.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now nginx-log-analytics
+# Adjust WorkingDirectory, and --profile for file mode. The images must already
+# be present (docker load / docker compose build): nothing is pulled or built.
+[Unit]
+Description=nginx-log-analytics (ClickHouse + log collector)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/nginx-log-dashboard-tui
+ExecStart=/usr/bin/docker compose --profile udp up -d --no-build --pull never
+# stop_grace_period in docker-compose.yml leaves the collector time to flush
+ExecStop=/usr/bin/docker compose --profile udp stop
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

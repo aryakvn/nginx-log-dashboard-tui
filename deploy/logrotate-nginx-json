@@ -4,17 +4,15 @@
 # Install as /etc/logrotate.d/nginx-json (adjust paths and restart settings).
 #
 # The collector's watcher supports BOTH styles:
-#   * copytruncate          — recommended with the collector: no signal dance,
-#                             the watcher sees the size shrink and restarts
-#                             from offset 0.
-#   * create (new inode)    — also supported: the watcher detects the inode
-#                             change at the same path and restarts from 0.
+#   * create (new inode)    — recommended: the old file is only renamed. The
+#                             collector keeps it open, reads it to the end and
+#                             then starts the new file at offset 0.
 #                             nginx must reopen the file (USR1 below).
-#
-# Any lines written between the collector's last poll (default 1 s) and the
-# truncation can be missed in either style. WATCH_INTERVAL=1s keeps that
-# window to well under a second at normal traffic rates; UDP mode avoids it
-# entirely.
+#   * copytruncate          — LOSES DATA: everything the collector has not read
+#                             yet is erased. That is up to one poll (default
+#                             1 s) in normal use, but ALL lines since the start
+#                             of a ClickHouse outage, because the collector
+#                             pauses reading until ClickHouse is back.
 
 /var/log/nginx/access.json {
     daily
@@ -25,14 +23,19 @@
     delaycompress
     dateext
 
-    # --- Style 1 (recommended with the collector): -------------------------
-    copytruncate
+    # --- Style 1 (recommended): --------------------------------------------
+    # The user is the one nginx workers run as: www-data on Debian/Ubuntu,
+    # usually nginx elsewhere (see `user` in nginx.conf).
+    # The group must match NGINX_LOG_GID in .env, or the collector cannot read:
+    # adm is 4, the default there (check with `getent group adm`).
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        [ ! -f /var/run/nginx.pid ] || kill -USR1 "$(cat /var/run/nginx.pid)"
+    endscript
 
-    # --- Style 2 (alternative): uncomment, and remove `copytruncate` above -
-    # (the group must match NGINX_LOG_GID in .env, or the collector cannot read)
-    # create 0640 www-data adm
-    # sharedscripts
-    # postrotate
-    #     [ -f /var/run/nginx.pid ] && kill -USR1 "$(cat /var/run/nginx.pid)"
-    # endscript
+    # --- Style 2 (only if nginx cannot be signalled): ----------------------
+    # WARNING: loses every line not read yet, see above. To use it, uncomment
+    # it and remove everything from `create` to `endscript`.
+    # copytruncate
 }

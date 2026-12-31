@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/go-1.22-00ADD8?logo=go&logoColor=white" alt="Go 1.22">
+  <img src="https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white" alt="Go 1.27">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen" alt="Zero dependencies">
   <img src="https://img.shields.io/badge/storage-ClickHouse-FFCC01?logo=clickhouse&logoColor=black" alt="ClickHouse">
   <img src="https://img.shields.io/badge/runs-air--gapped-informational" alt="Runs air-gapped">
@@ -43,6 +43,7 @@
 - [Configuration](#configuration)
 - [Data model & queries](#data-model--queries)
 - [Offline deployment](#offline-deployment)
+- [Upgrading](#upgrading)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
 
@@ -120,9 +121,14 @@ The collector stores both addresses:
 - **`cdn_ip`**: always `remote_addr`, i.e. the CDN edge node.
 
 Countries are resolved from `client_ip`, never from the edge. Make sure your CDN
-sends `X-Forwarded-For`, and that it overwrites or validates what the client sent:
-the leftmost entry is otherwise client-controlled and can be forged. Cloudflare does by default; Fastly, CloudFront and Akamai
-support it, so enable it there and verify.
+sends `X-Forwarded-For`.
+
+> **The visitor address can be forged by default.** Most CDNs, Cloudflare included,
+> [append](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
+> to an `X-Forwarded-For` header sent by the client, so its first entry is whatever
+> the client wrote. To prevent this, let nginx resolve the visitor: list your CDN's
+> address ranges in the commented realip block of
+> [`nginx/nginx-log-format.conf`](nginx/nginx-log-format.conf) and follow the steps there.
 
 ## Ingestion modes
 
@@ -164,21 +170,26 @@ NGINX_LOG_GID=4                        # host group that may read the logs (adm)
 docker compose --profile file up -d
 ```
 
-The watcher polls every `WATCH_INTERVAL`, reads only appended bytes, and persists
-offsets to `/data/offsets.json` so it resumes exactly where it stopped. By default
+The watcher polls every `WATCH_INTERVAL` and reads only appended bytes. Its position
+is saved to `/data/offsets.json` once ClickHouse has confirmed the rows, so a restart
+resumes there. A crash can store about one batch twice, but loses nothing. By default
 it starts at the end of the file; set `START_FROM_BEGINNING=true` to import history.
 
 **Log rotation:** both styles are supported, and
 [`deploy/logrotate-nginx-json`](deploy/logrotate-nginx-json) is a ready-made policy.
 
-- `copytruncate` (recommended): the shrink, or changed first bytes if the file has
-  already grown back, is detected and reading restarts at 0.
-  No `USR1` needed.
-- `create` / rename: the inode change is detected and reading restarts at 0;
-  nginx reopens its log on `USR1` in `postrotate`.
+- `create` / rename (recommended): the collector finishes the renamed file, then
+  reads the new one from 0. nginx reopens its log on `USR1` in `postrotate`. Set the
+  user in the policy to the one nginx runs as (`www-data` on Debian and Ubuntu,
+  usually `nginx` elsewhere) and the group to the one in `NGINX_LOG_GID`.
+- `copytruncate`: **loses every line not read yet.** That is at most one poll in
+  normal use, but everything since the start of a ClickHouse outage, because the
+  collector pauses reading until ClickHouse is back. Use it only if nginx cannot be
+  signalled.
 
-Lines written between the last poll and the rotation can be lost. With the default
-1 s poll this is negligible; lower `WATCH_INTERVAL` or use UDP if you need zero loss.
+After a restart, the collector looks for a renamed file in the same directory. Keep
+`delaycompress`, so that it is not compressed before it was read. If the log was
+rotated twice or more while the collector was stopped, the files in between are skipped.
 
 ## GeoIP
 
@@ -188,8 +199,9 @@ into the `collector-data` volume, once. To refresh, delete the file and restart
 the collector.
 
 **Offline servers:** set `GEOIP_URL=` (empty) in `.env`, or point it at a local
-mirror. Otherwise the startup download fails, and if outbound traffic is silently
-dropped the collector waits up to 2 minutes for it. To install by hand, copy a
+mirror. Otherwise the download fails, which can take up to 2 minutes if outbound
+traffic is silently dropped. File mode waits for it before it starts reading. UDP mode
+downloads in the background: rows stored before it is ready have no country. To install by hand, copy a
 `GeoLite2-Country.mmdb` from your MaxMind account (free) into the volume:
 
 ```bash
@@ -217,7 +229,7 @@ docker compose --profile udp run --rm dashboard
 | **Network** | average and busiest-minute bit rate in each direction; requests, share, visitors, bytes, p95 latency, 4xx % and 5xx % per CDN edge and per client network (/24, /48); clients using most bandwidth. Rates count response bodies and whole requests, without response headers, TLS or TCP overhead |
 | **Source countries** | requests, share, unique visitors, bytes, p95 latency and error % per country (needs [GeoIP](#geoip)) |
 | **Devices** | device type, operating system, browser, and the names of bots, scripts and apps |
-| **When people visit** | weekday × hour heatmap of the last 7 days (30 for the 30d range) |
+| **When people visit** | weekday × hour heatmap of the last 7 days (28 for the 30d range) |
 | **Top source IPs** | top 15 visitors with country, requests, distinct paths, latency, error % |
 | **Content** | most requested paths, paths using most bandwidth, referring sites, cache status and hit rate, methods, protocols, and the health of each host |
 | **Latency** | percentiles, response times over time as a heatmap, and the paths that consume most of the total handling time |
@@ -243,7 +255,10 @@ apps using a plain HTTP library count as automated.
 | `p` | pause auto-refresh |
 | `q` | quit |
 
-The page refreshes every `REFRESH_INTERVAL` (default 5 s).
+The page refreshes every `REFRESH_INTERVAL` (default 5 s), but at most once a minute
+on the 7d range and every 5 minutes on the 30d range; `r` refreshes at once. These two
+ranges may take up to 5 minutes to load, the others 30 seconds. The weekday heatmap can
+be 5 minutes old. Distinct counts such as visitors are approximate, within about 1%.
 
 ### Forecasts and error anomalies
 
@@ -291,7 +306,7 @@ All settings are environment variables. Copy [`.env.example`](.env.example) to `
 | Variable | Default | Description |
 |---|---|---|
 | `DASH_TZ` | `UTC` | timezone of all times on the dashboard (e.g. `Europe/Berlin`); storage is always UTC. An unknown name stops the dashboard at startup |
-| `REFRESH_INTERVAL` | `5s` | auto-refresh interval |
+| `REFRESH_INTERVAL` | `5s` | auto-refresh interval (at least 1 minute on 7d, 5 minutes on 30d) |
 
 **Shared**
 
@@ -308,7 +323,10 @@ All settings are environment variables. Copy [`.env.example`](.env.example) to `
 partitioned by day and ordered by `(ts, client_ip)`. Retention is unlimited; the
 schema has a commented `TTL` example for capping it. The schema is applied only on
 the database's first start, so existing deployments need a manual `ALTER` for
-schema changes.
+schema changes (see [Upgrading](#upgrading)).
+
+ClickHouse's own `system.*_log` tables are kept for 7 days
+([`clickhouse/config/system-log-ttl.xml`](clickhouse/config/system-log-ttl.xml)).
 
 ```sql
 -- docker compose exec clickhouse clickhouse-client --database nginx
@@ -333,16 +351,68 @@ the base images are available and ship the result:
 
 ```bash
 docker compose --profile udp build
-docker save nginx-log-analytics:latest | gzip > nla-image.tar.gz
-scp nla-image.tar.gz docker-compose.yml .env offline-server:
+docker compose pull clickhouse
+docker save nginx-log-analytics:latest clickhouse/clickhouse-server:26.8-alpine | gzip > nla-images.tar.gz
+scp -r nla-images.tar.gz docker-compose.yml .env clickhouse offline-server:
 
-# on the offline server (also needs clickhouse/clickhouse-server:24.8-alpine)
-docker load < nla-image.tar.gz
+# on the offline server
+docker load < nla-images.tar.gz
 docker compose --profile udp up -d
 ```
 
 Prebuilt binaries for Linux, macOS and the BSDs are attached to each
 [GitHub release](../../releases). The dashboard is Linux-only.
+
+`clickhouse/` holds the schema and the ClickHouse configuration. Without it the table
+is never created.
+
+## Upgrading
+
+Existing installs with ClickHouse 24.8 move to 26.8 in place: the data volume is
+reused. **ClickHouse does not support downgrading**, so back up first. For file mode,
+use `--profile file`.
+
+```bash
+# 1. stop everything; the collector stores what it holds first
+docker compose --profile udp stop -t 40
+
+# 2. back up the database volume into the current directory
+docker run --rm --entrypoint tar -v nginx-log-analytics_clickhouse-data:/data:ro -v "$PWD":/backup \
+    clickhouse/clickhouse-server:24.8-alpine czf /backup/clickhouse-data.tar.gz -C /data .
+
+# 3. install the new files and images: `git pull` and build,
+#    or follow "Offline deployment" and copy clickhouse/ too
+
+# 4. start the new version
+docker compose --profile udp up -d
+
+# 5. update the table (use your own names if you changed CLICKHOUSE_DATABASE / _TABLE)
+docker compose exec clickhouse clickhouse-client --query \
+    "ALTER TABLE nginx.logs MODIFY COLUMN request_length UInt64"
+docker compose exec clickhouse clickhouse-client --query \
+    "ALTER TABLE nginx.logs MODIFY SETTING non_replicated_deduplication_window = 100"
+```
+
+Until step 5, requests of 4 GiB or more are stored with a wrong `request_length`:
+ClickHouse accepts the value and silently wraps it.
+
+ClickHouse renames its old system logs to `system.*_log_0` (or a higher number) and
+never expires them. Drop them to free the space:
+
+```bash
+docker compose exec -T clickhouse clickhouse-client --query \
+    "SELECT concat('DROP TABLE system.', name, ';') FROM system.tables
+     WHERE database = 'system' AND match(name, '_log_[0-9]+$')" > drop-old-logs.sql
+cat drop-old-logs.sql     # check the list
+docker compose exec -T clickhouse clickhouse-client < drop-old-logs.sql
+```
+
+To go back, stop the stack, empty the volume, unpack the backup into it and start the
+old version. Rows stored since the backup are lost.
+
+In file mode, also install the new
+[`deploy/logrotate-nginx-json`](deploy/logrotate-nginx-json), now that the collector
+finishes renamed files.
 
 ## Development
 
@@ -360,13 +430,13 @@ internal/mmdb/      GeoIP .mmdb reader
 internal/chclient/  ClickHouse HTTP client
 nginx/              log_format to include in nginx
 clickhouse/init/    schema, applied on first DB start
-deploy/             logrotate policy for file mode
+clickhouse/config/  ClickHouse server settings (expiry of its own logs)
+deploy/             logrotate policy for file mode, systemd unit
 ```
 
-The GeoIP tests need MaxMind's test databases (see the header of
-`internal/mmdb/mmdb_test.go`) and skip if they are absent. The dashboard's SQL is
-tested against a real ClickHouse with this schema when `CLICKHOUSE_TEST_URL` (and
-`CLICKHOUSE_TEST_PASSWORD`) are set.
+The dashboard's SQL is tested against a real ClickHouse with this schema when
+`CLICKHOUSE_TEST_URL` (and `CLICKHOUSE_TEST_PASSWORD`) are set, and skipped otherwise.
+CI runs these tests, `go vet` and a `gofmt` check on every push and pull request.
 
 ## Troubleshooting
 
