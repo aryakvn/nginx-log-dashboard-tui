@@ -88,9 +88,12 @@ func (t *tty) size() (int, int) {
 
 const (
 	// ?1000h+?1006h: SGR mouse reporting so the wheel scrolls the page
-	ansiAltOn     = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H"
-	ansiAltOff    = "\x1b[?1006l\x1b[?1000l\x1b[2J\x1b[?25h\x1b[?1049l"
-	ansiClearHome = "\x1b[2J\x1b[H"
+	ansiAltOn  = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H"
+	ansiAltOff = "\x1b[?1006l\x1b[?1000l\x1b[2J\x1b[?25h\x1b[?1049l"
+	// Repaints overwrite the old frame: clearing the screen first flickers.
+	// ?2026: the terminal shows the frame at once; ignored where unsupported.
+	ansiFrameOn  = "\x1b[?2026h\x1b[H"
+	ansiFrameOff = "\x1b[?2026l"
 )
 
 // ------------------------------------------------------------------ model --
@@ -182,14 +185,16 @@ func main() {
 	tick := time.NewTicker(cfg.Refresh)
 	defer tick.Stop()
 
+	paint := func() {
+		w, h := t.size()
+		t.out.WriteString(ansiFrameOn + a.render(w, h, cfg) + ansiFrameOff)
+	}
 	forceRefresh <- struct{}{} // first paint; refresh() repaints again when data lands
 
 	for {
 		select {
 		case <-forceRefresh:
-			w, h := t.size()
-			t.out.WriteString(ansiClearHome)
-			t.out.WriteString(a.render(w, h, cfg))
+			paint()
 		case k, ok := <-keys:
 			if !ok {
 				return
@@ -201,13 +206,9 @@ func main() {
 			if a.refreshDue() {
 				go a.refresh(cfg)
 			}
-			w, h := t.size()
-			t.out.WriteString(ansiClearHome)
-			t.out.WriteString(a.render(w, h, cfg))
+			paint()
 		case <-resize:
-			w, h := t.size()
-			t.out.WriteString(ansiClearHome)
-			t.out.WriteString(a.render(w, h, cfg))
+			paint()
 		}
 	}
 }

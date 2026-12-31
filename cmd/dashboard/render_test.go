@@ -76,6 +76,11 @@ func TestPageRender(t *testing.T) {
 					if visibleLen(l) > size[0] {
 						t.Fatalf("size %v: line exceeds width: %q", size, l)
 					}
+					// frames overwrite each other: a short line must erase the old rest,
+					// a full one would erase its own last character
+					if strings.HasSuffix(l, "\x1b[K") != (visibleLen(l) < size[0]) {
+						t.Fatalf("size %v: wrong erase at the end of line: %q", size, l)
+					}
 				}
 				if a.scroll < 0 || a.scroll > len(a.page(size[0])) {
 					t.Fatalf("scroll %d not clamped: %d", scroll, a.scroll)

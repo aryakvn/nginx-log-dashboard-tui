@@ -267,8 +267,11 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 
 	var b strings.Builder
 	for i, l := range lines {
-		b.WriteString(truncateANSI(l, w))
-		b.WriteString("\x1b[K")
+		l = truncateANSI(l, w)
+		b.WriteString(l)
+		if visibleLen(l) < w { // after a full line the cursor is still on its last cell
+			b.WriteString("\x1b[K")
+		}
 		if i < len(lines)-1 { // a newline after the bottom row would scroll the screen
 			b.WriteString("\r\n")
 		}
