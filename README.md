@@ -345,6 +345,7 @@ The GeoIP tests need MaxMind's test databases (see the header of
 
 | Symptom | Cause / fix |
 |---|---|
+| `cGray`, `hbar` or `countryLabel` redeclared | Check for files left over from another branch. On `main`, Docker excludes `cmd/dashboard/charts.go` and `cmd/dashboard/countries.go` via `.dockerignore`. For a direct Go build, use a clean checkout in a separate directory to preserve local changes. |
 | `clickhouse unreachable`, then retries | ClickHouse is still starting; batches are re-queued and flushed once it answers. If it persists, check `docker compose logs clickhouse` and the credentials in `.env`. |
 | No rows after deploy (file mode) | Reading starts at the end of the file. Set `START_FROM_BEGINNING=true` to import history. |
 | Country panels empty | GeoIP download failed or `GEOIP_DB` is unset. Check the collector logs; see [GeoIP](#geoip). |
