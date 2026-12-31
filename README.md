@@ -21,8 +21,9 @@
 
 - **Two ingestion modes:** UDP syslog straight from nginx (fire-and-forget, zero
   hot-path latency), or a rotation-aware tailer for read-only mounted log files.
-- **Terminal dashboard:** one scrollable page with traffic histograms, status/country
-  breakdowns, latency percentiles, top IPs and paths, errors and load.
+- **Terminal dashboard:** one scrollable page with request and error forecasts,
+  error-rate anomalies, traffic histograms, status/country breakdowns, latency
+  percentiles, top IPs and paths, errors and load.
 - **CDN-aware:** stores the real visitor IP from `X-Forwarded-For` *and* the CDN
   edge address, so countries and top-IP panels reflect real visitors.
 - **GeoIP built in:** a dependency-free `.mmdb` reader. The database is downloaded
@@ -198,6 +199,7 @@ docker compose --profile udp run --rm dashboard
 | Panel | What it shows |
 |---|---|
 | **Metrics** | requests, unique visitors, countries, volume, avg rps, peak minute, 4xx/5xx and error %, latency avg/p95/p99, upstream share |
+| **Forecast** | expected requests, errors and error rate for the next interval, plus the three most recent error-rate anomalies (UTC) |
 | **Traffic over time** | requests, errors and bandwidth histograms (UTC); empty buckets stay visible as gaps |
 | **Breakdown** | donut charts for status classes, countries, methods and cache status |
 | **Latency** | p50/p90/p95/p99/max of `request_time` and upstream time, connect time, response-time histogram, slowest paths |
@@ -219,6 +221,24 @@ docker compose --profile udp run --rm dashboard
 | `q` | quit |
 
 The page refreshes every `REFRESH_INTERVAL` (default 5 s).
+
+### Forecasts and error anomalies
+
+The forecast covers one traffic chart interval, from 10 seconds on the 15m
+range to 6 hours on the 30d range. On the default 1h range it covers 30 seconds.
+The dashboard uses the last 20 complete intervals and needs traffic in at
+least six. It averages request and error counts separately, giving each older
+interval 80% of the weight of the next one. Gaps after traffic starts count
+as zero volume. Errors include all HTTP statuses of 400 or higher.
+
+The dashboard checks each completed interval with traffic against the preceding
+20 intervals, again requiring six with traffic. A spike or drop means the error
+rate differs from the historical rate by at least three standard deviations
+and the error count differs by at least three from the expected count at that
+traffic volume. The threshold accounts for both historical variation and
+sampling noise. A surge in requests with the usual error rate won't trigger
+an alert. The panel shows how many intervals were flagged and compares the
+latest unusual rates with their baselines.
 
 ## Configuration
 

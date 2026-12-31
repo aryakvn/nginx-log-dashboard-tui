@@ -89,8 +89,10 @@ type kvRow struct {
 
 // snapshot holds the latest fetched data for all tabs.
 type snapshot struct {
+	period    int
 	overview  overview
 	timeline  []bucket
+	traffic   trafficAnalysis
 	topIPs    []ipRow
 	countries []countryRow
 	hours     [24]hourRow
@@ -123,7 +125,7 @@ func (a *app) refresh(cfg dashConfig) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	s := snapshot{}
+	s := snapshot{period: period}
 	err := func() error {
 		if e := a.ch.Ping(ctx); e != nil {
 			a.mu.Lock()
@@ -271,6 +273,7 @@ func fetchTimeline(ctx context.Context, a *app, period int, s *snapshot) error {
 	}
 	if len(rows) > 0 {
 		s.timeline = fillBuckets(got, rows[0]["nowb"], p.Bucket, p.Seconds/p.Bucket)
+		s.traffic = analyzeTraffic(s.timeline, rows[0]["nowb"])
 	}
 	return nil
 }

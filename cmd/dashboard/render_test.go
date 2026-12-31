@@ -9,7 +9,7 @@ import (
 // TestPageRender renders the scrollable page with empty and populated data at
 // several terminal sizes and scroll offsets; any panic or overflow shows up here.
 func TestPageRender(t *testing.T) {
-	d := snapshot{}
+	d := snapshot{period: defaultPeriod}
 	d.overview.Requests = 1234
 	d.overview.Visitors = 99
 	d.overview.Countries = 5
@@ -24,7 +24,9 @@ func TestPageRender(t *testing.T) {
 	d.overview.UpstreamReq = 600
 	d.overview.AvgUpstream = 0.2
 	d.overview.AvgRT, d.overview.P95RT, d.overview.P99RT = 0.1, 0.5, 0.9
-	d.timeline = []bucket{{"2026-12-08 10:00", 100, 10, 5, 4096}, {"2026-12-08 10:01", 200, 20, 1, 8192}}
+	d.timeline = sampleTimeline(10, 100, 2)
+	d.timeline[10].Errors = 60
+	d.traffic = analyzeTraffic(d.timeline, d.timeline[11].Time)
 	for i := range d.hours {
 		d.hours[i] = hourRow{Hour: i, Requests: uint64(100 + i), Visitors: 5, AvgRT: 0.1, ErrPct: 1}
 	}

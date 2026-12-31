@@ -341,7 +341,6 @@ func (a *app) page(w int) []string {
 		cWhite+secs(o.AvgRT)+cReset, cWhite+secs(o.P95RT)+cReset, cWhite+secs(o.P99RT)+cReset,
 		cWhite+secs(o.AvgUpstream)+cReset, pctOf(o.UpstreamReq, total))
 
-	// ---- histograms over time ----
 	p := periods[a.period]
 	bucketLabel := fmt.Sprintf("%ds", p.Bucket)
 	switch {
@@ -350,6 +349,14 @@ func (a *app) page(w int) []string {
 	case p.Bucket%60 == 0:
 		bucketLabel = fmt.Sprintf("%dm", p.Bucket/60)
 	}
+	add(section("FORECAST  "+cGray+"next "+bucketLabel+"  (4xx+5xx errors)", w)...)
+	if d.period == a.period {
+		renderForecast(line, d.traffic, w)
+	} else {
+		line(" %sWaiting for %s data%s", cGray, p.Label, cReset)
+	}
+
+	// ---- histograms over time ----
 	add(section(fmt.Sprintf("TRAFFIC OVER TIME  %s(UTC, per %s bucket)", cGray, bucketLabel), w)...)
 	req := make([]uint64, len(d.timeline))
 	errs := make([]uint64, len(d.timeline))
@@ -435,6 +442,60 @@ func (a *app) page(w int) []string {
 func section(title string, w int) []string {
 	return []string{"", cBold + "━━ " + title + " " + cReset + cGray +
 		strings.Repeat("━", maxInt(w-visibleLen(title)-4, 0)) + cReset}
+}
+
+func forecastCount(value float64) string {
+	if value > 0 && value < 1 {
+		return "<1"
+	}
+	return comma(uint64(math.Round(value)))
+}
+
+func renderForecast(line func(string, ...any), t trafficAnalysis, w int) {
+	if t.active < minActive {
+		line(" %sActive buckets  %d of %d needed%s", cGray, t.active, minActive, cReset)
+	} else {
+		rate := 100 * t.errors / t.requests
+		requests := cCyan + forecastCount(t.requests) + cReset
+		errors := fmt.Sprintf("%s%s%s (%.2f%%)", errColor(rate), forecastCount(t.errors), cReset, rate)
+		summary := fmt.Sprintf(" Requests %s   Errors %s", requests, errors)
+		if visibleLen(summary) > w {
+			line(" Requests %s", requests)
+			line(" Errors   %s", errors)
+		} else {
+			line("%s", summary)
+		}
+	}
+
+	switch {
+	case t.checked == 0:
+		line(" %sError anomalies · waiting for history%s", cGray, cReset)
+	case len(t.anomalies) == 0:
+		line(" %sNo error anomalies%s in %d buckets", cGreen, cReset, t.checked)
+	default:
+		line(" %sError anomalies%s  %d of %d · UTC", cBold, cReset, len(t.anomalies), t.checked)
+		for i := len(t.anomalies) - 1; i >= max(0, len(t.anomalies)-3); i-- {
+			a := t.anomalies[i]
+			when := esc(a.Time)
+			if len(when) == 19 {
+				when = when[5:]
+			}
+			actual := pctOf(a.Errors, a.Requests)
+			direction := cRed + "spike" + cReset
+			if actual < 100*a.baseline {
+				direction = cCyan + "drop " + cReset
+			}
+			rates := fmt.Sprintf("%.2f%% vs %.2f%% usual", actual, 100*a.baseline)
+			counts := fmt.Sprintf("%s/%s errors", comma(a.Errors), comma(a.Requests))
+			summary := fmt.Sprintf(" %s  %s  %s", when, direction, counts)
+			if visibleLen(summary)+len(rates)+2 > w {
+				line("%s", summary)
+				line("   %s", rates)
+			} else {
+				line("%s  %s", summary, rates)
+			}
+		}
+	}
 }
 
 func latLabel(i int) string {
