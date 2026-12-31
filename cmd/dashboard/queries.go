@@ -38,9 +38,20 @@ type bucket struct {
 	Requests uint64
 	Visitors uint64
 	Errors   uint64
-	Bytes    uint64
+	Bytes    uint64 // sent
+	Received uint64 // request bytes
+	Gateway  uint64 // 502, 503 and 504 responses
 	Human    uint64
 	P95      float64
+	UpP95    float64 // upstream response time
+	ConnP95  float64 // upstream connect time
+}
+
+// groupRow is the traffic of one host, CDN edge or client network.
+type groupRow struct {
+	Key                       string
+	Requests, Visitors, Bytes uint64
+	P95RT, Pct4xx, Pct5xx     float64
 }
 
 // dateRow is one row of the requests-by-date histogram.
@@ -132,7 +143,15 @@ type snapshot struct {
 	cacheDist  []kvRow
 	methods    []kvRow
 	statuses   []kvRow
-	hosts      []kvRow
+	hosts      []groupRow
+	edges      []groupRow // by cdn_ip
+	networks   []groupRow // by client /24 or /48
+	talkers    []kvRow    // clients, Value is bytes sent
+	protocols  []kvRow
+	peakOut    uint64  // bytes sent in the minute with most
+	peakIn     uint64  // bytes received in the minute with most
+	newestAge  float64 // seconds since the newest request
+	storeDelay float64 // p95 seconds between a request and its insert
 	referrers  []kvRow
 	topPaths   []kvRow
 	heavyPaths []kvRow // Value is bytes
@@ -202,7 +221,7 @@ func (a *app) fetchAll(ctx context.Context, s *snapshot) error {
 		return err
 	}
 	jobs := []func() error{
-		f.overview, f.previous, f.previousHuman, f.timeline, f.timelineHuman, f.clients, f.dates, f.latHeat, f.week, f.countries, f.latency, f.costPaths, f.errPaths, f.scanners,
+		f.overview, f.previous, f.previousHuman, f.timeline, f.timelineHuman, f.clients, f.dates, f.latHeat, f.week, f.countries, f.latency, f.costPaths, f.errPaths, f.scanners, f.peaks, f.delivery,
 		func() error { return f.ips(&s.topIPs, false, 15) },
 		func() error { return f.ips(&s.errIPs, true, 12) },
 		func() error {
@@ -210,7 +229,11 @@ func (a *app) fetchAll(ctx context.Context, s *snapshot) error {
 		},
 		func() error { return f.kv(&s.methods, "method", "count()", "", 8) },
 		func() error { return f.kv(&s.statuses, "toString(status)", "count()", "", 10) },
-		func() error { return f.kv(&s.hosts, "host", "count()", "", 8) },
+		func() error { return f.groups(&s.hosts, "host", 10) },
+		func() error { return f.groups(&s.edges, "cdn_ip", 10) },
+		func() error { return f.groups(&s.networks, networkSQL, 10) },
+		func() error { return f.kv(&s.talkers, "client_ip", "sum(bytes)", "", 10) },
+		func() error { return f.kv(&s.protocols, protocolSQL, "count()", "", 8) },
 		func() error {
 			return f.kv(&s.referrers, "domainWithoutWWW(referer)", "count()",
 				" AND k != '' AND k != domainWithoutWWW(concat('http://', host))", 10)
@@ -331,6 +354,41 @@ func (f *fetcher) kv(dst *[]kvRow, key, value, cond string, limit int) error {
 	return f.query(sql, func(r row) { *dst = append(*dst, kvRow{r["k"], r.u("c")}) })
 }
 
+// networkSQL is the client's /24 (IPv4) or /48 (IPv6): the size a block rule or
+// one customer usually covers.
+const networkSQL = `multiIf(
+	isIPv4String(client_ip), concat(toString(tupleElement(IPv4CIDRToRange(toIPv4OrDefault(client_ip), 24), 1)), '/24'),
+	isIPv6String(client_ip), concat(toString(tupleElement(IPv6CIDRToRange(toIPv6OrDefault(client_ip), 48), 1)), '/48'),
+	client_ip)`
+
+const protocolSQL = "trimBoth(concat(protocol, ' ', scheme))"
+
+func (f *fetcher) groups(dst *[]groupRow, key string, limit int) error {
+	return f.query("SELECT "+key+` AS k, count() AS requests, uniqExact(client_ip) AS visitors, sum(bytes) AS total_bytes,
+		quantile(0.95)(request_time) AS p95, 100.0 * countIf(status >= 400 AND status < 500) / count() AS p4xx,
+		100.0 * countIf(status >= 500) / count() AS p5xx`+
+		f.period()+" GROUP BY k ORDER BY requests DESC, k LIMIT "+strconv.Itoa(limit), func(r row) {
+		*dst = append(*dst, groupRow{Key: r["k"], Requests: r.u("requests"), Visitors: r.u("visitors"), Bytes: r.u("total_bytes"),
+			P95RT: r.f("p95"), Pct4xx: r.f("p4xx"), Pct5xx: r.f("p5xx")})
+	})
+}
+
+func (f *fetcher) peaks() error {
+	return f.query("SELECT max(o) AS peak_out, max(i) AS peak_in FROM (SELECT sum(bytes) AS o, sum(request_length) AS i"+
+		f.period()+" GROUP BY toStartOfMinute(ts))", func(r row) {
+		f.s.peakOut, f.s.peakIn = r.u("peak_out"), r.u("peak_in")
+	})
+}
+
+// delivery tells whether logs still arrive, and how long they take.
+func (f *fetcher) delivery() error {
+	return f.query("SELECT toUnixTimestamp64Milli(max(ts)) AS newest,"+
+		" quantile(0.95)(toUnixTimestamp64Milli(inserted_at) - toUnixTimestamp64Milli(ts)) AS delay"+f.period(), func(r row) {
+		f.s.newestAge = float64(max(f.now-r.i("newest"), 0)) / 1000
+		f.s.storeDelay = max(r.f("delay"), 0) / 1000
+	})
+}
+
 var overviewSQL = `SELECT
 	count() AS requests, uniqExact(client_ip) AS visitors,
 	uniqExactIf(country, country != '') AS countries, sum(bytes) AS total_bytes,
@@ -419,10 +477,13 @@ func (f *fetcher) timeline() error {
 	var got []bucket
 	err := f.query("SELECT "+f.timelineKey()+` AS b,
 		count() AS requests, uniqExact(client_ip) AS visitors, countIf(status >= 400) AS errors,
-		sum(bytes) AS total_bytes, quantile(0.95)(request_time) AS p95`+
+		sum(bytes) AS total_bytes, sum(request_length) AS received, countIf(status IN (502, 503, 504)) AS gateway,
+		quantile(0.95)(request_time) AS p95, quantileIf(0.95)(upstream_time, upstream_time > 0) AS up95,
+		quantileIf(0.95)(upstream_connect, upstream_connect > 0) AS conn95`+
 		f.period()+" GROUP BY b ORDER BY b", func(r row) {
 		got = append(got, bucket{T: r.i("b"), Requests: r.u("requests"), Visitors: r.u("visitors"),
-			Errors: r.u("errors"), Bytes: r.u("total_bytes"), P95: r.f("p95")})
+			Errors: r.u("errors"), Bytes: r.u("total_bytes"), Received: r.u("received"), Gateway: r.u("gateway"),
+			P95: r.f("p95"), UpP95: r.f("up95"), ConnP95: r.f("conn95")})
 	})
 	if len(got) > 0 {
 		now, step := f.now/1000, int64(p.Bucket)

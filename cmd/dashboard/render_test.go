@@ -23,7 +23,8 @@ func fullSnapshot() snapshot {
 		Errors5xx: 54, Errors4xx: 80, Status2xx: 1000, Status3xx: 100, Human: 900, UpstreamReq: 600, AvgUpstream: 0.2}
 	d.prev = overview{Requests: 1000, Visitors: 120, Bytes: 1, P95RT: 0.1, Errors5xx: 1, Human: 1000}
 	for i := 0; i < 121; i++ {
-		d.timeline = append(d.timeline, bucket{T: 1765188000 + int64(i)*30, Requests: uint64(i), Visitors: 5, Errors: uint64(i / 10), Bytes: 4096, Human: 3, P95: 0.2})
+		d.timeline = append(d.timeline, bucket{T: 1765188000 + int64(i)*30, Requests: uint64(i), Visitors: 5, Errors: uint64(i / 10), Bytes: 4096, Received: 900, Gateway: uint64(i % 3),
+			Human: 3, P95: 0.2, UpP95: 0.1, ConnP95: 0.002})
 		for l := range d.latHeat {
 			d.latHeat[l] = append(d.latHeat[l], uint64(i*l))
 		}
@@ -46,7 +47,10 @@ func fullSnapshot() snapshot {
 	d.latency = latencyStats{P50: 0.1, P90: 0.2, P95: 0.3, P99: 0.4, Avg: 0.1, Max: 2, UP50: 0.05, UP90: 0.1, UP99: 0.2, UCAvg: 0.01}
 	kv := []kvRow{{"a rather long label that must be cut somewhere", 900}, {"", 30}, {"x", 1}}
 	d.devices, d.oses, d.browsers, d.agents, d.cacheDist, d.methods = kv, kv, kv, kv, kv, kv
-	d.hosts, d.referrers, d.topPaths, d.heavyPaths, d.busiest = kv, kv, kv, kv, kv
+	d.talkers, d.protocols, d.referrers, d.topPaths, d.heavyPaths, d.busiest = kv, kv, kv, kv, kv, kv
+	groups := []groupRow{{"2001:4860:4860:1111:2222:3333:4444:8888", 123456789, 1234567, 1 << 40, 12.5, 100, 99.9}, {Key: "", Requests: 1}}
+	d.hosts, d.edges, d.networks = groups, groups, groups
+	d.peakOut, d.peakIn, d.newestAge, d.storeDelay = 1<<30, 1<<20, 3.2, 1.5
 	d.statuses = []kvRow{{"200", 900}, {"404", 60}, {"500", 30}, {"0", 1}}
 	return d
 }
@@ -152,9 +156,39 @@ func TestStackBar(t *testing.T) {
 }
 
 func TestVchartShowsSmallValues(t *testing.T) {
-	out := vchart("T", []uint64{1, 0, 100000}, []string{"a", "b", "c"}, 40, 2, cAccent, comma)
+	out := vchart("T", []uint64{1, 0, 100000}, []string{"a", "b", "c"}, nil, -1, 40, 2, cAccent, comma)
 	if bottom := out[2]; strings.Count(bottom, "▁") == 0 || !strings.Contains(bottom, "█") {
 		t.Fatalf("bottom row: %q", bottom)
+	}
+}
+
+func TestVchartMarksAndForecast(t *testing.T) {
+	plain := strings.NewReplacer(cBold, "", cReset, "", cGray, "", cCrit, "")
+	for _, n := range []int{4, 20, 500} { // wide bars, stretched, resampled
+		vals, labels, marks := make([]uint64, n), make([]string, n), make([]string, n)
+		vals[n/2], marks[n/2] = 10, markSpike
+		for _, next := range []float64{20, 0.4, 0, -1} {
+			out := vchart("T", vals, labels, marks, next, 50, 2, cCrit, comma)
+			for i := range out {
+				out[i] = plain.Replace(out[i])
+			}
+			mark, bottom, axis := []rune(out[1]), []rune(out[3]), out[5]
+			at := slices.Index(mark, '▲')
+			if at < 0 || bottom[at] == ' ' || strings.Count(out[1], "▲") != 1 {
+				t.Errorf("n=%d next=%v: mark not above its bar:\n%s", n, next, strings.Join(out, "\n"))
+			}
+			if got := string(bottom[len(bottom)-nextW:]); (next > 0) != (strings.TrimSpace(got) != "") {
+				t.Errorf("n=%d next=%v: forecast bar %q", n, next, got)
+			}
+			if strings.HasSuffix(axis, "next") != (next >= 0) {
+				t.Errorf("n=%d next=%v: axis %q", n, next, axis)
+			}
+			for _, l := range out[1:] {
+				if visibleLen(l) > 50 {
+					t.Errorf("n=%d: %d columns wide", n, visibleLen(l))
+				}
+			}
+		}
 	}
 }
 
@@ -172,6 +206,23 @@ func TestDelta(t *testing.T) {
 	} {
 		if got := delta(tc.now, tc.prev, tc.upIsBad, tc.points); got != tc.want {
 			t.Errorf("delta(%v, %v) = %q, want %q", tc.now, tc.prev, got, tc.want)
+		}
+	}
+}
+
+func TestNetworkLabels(t *testing.T) {
+	for _, tc := range [][2]string{
+		{bitRate(125_000_000, 1), "1.00 Gbit/s"},
+		{bitRate(125_000, 1), "1.00 Mbit/s"},
+		{bitRate(7500, 60), "1.0 kbit/s"},
+		{statusName("404"), "404 Not Found"},
+		{statusName("499"), "499 Client Closed Request"},
+		{statusName("599"), "599"},
+		{cacheHitRate([]kvRow{{"not cached", 1000}, {"HIT", 70}, {"STALE", 5}, {"MISS", 25}}), "  " + cGray + "(hit rate 75.0%)"},
+		{cacheHitRate([]kvRow{{"not cached", 1000}}), ""}, // no cache configured
+	} {
+		if tc[0] != tc[1] {
+			t.Errorf("got %q, want %q", tc[0], tc[1])
 		}
 	}
 }
@@ -286,10 +337,24 @@ func TestAllPanelsOnClickHouse(t *testing.T) {
 						t.Errorf("%s hold %d of %d requests", name, sum, s.overview.Requests)
 					}
 				}
+				if s.overview.Requests > 0 && (len(s.hosts) == 0 || len(s.edges) == 0 || len(s.networks) == 0 ||
+					len(s.protocols) == 0 || len(s.talkers) == 0 || s.peakOut == 0 || s.peakIn == 0 || s.storeDelay == 0) {
+					t.Errorf("empty network panel: %+v", s)
+				}
 				if (tr == 1 && s.overview.autoPct() > 1) || (tr == 2 && s.overview.Human > 0) {
 					t.Errorf("filter %s: %d of %d requests are human", traffics[tr].Label, s.overview.Human, s.overview.Requests)
 				}
 			})
+		}
+	}
+}
+
+func TestNetworksOnClickHouse(t *testing.T) {
+	ch := testClickHouse(t)
+	for ip, want := range map[string]string{"8.8.4.200": "8.8.4.0/24", "2001:4860:4860::8888": "2001:4860:4860::/48", "-": "-"} {
+		rows, err := ch.QueryRows(context.Background(), "SELECT "+networkSQL+" AS k FROM (SELECT '"+ip+"' AS client_ip)")
+		if err != nil || len(rows) != 1 || rows[0]["k"] != want {
+			t.Errorf("%s: %v, %v, want %s", ip, rows, err, want)
 		}
 	}
 }

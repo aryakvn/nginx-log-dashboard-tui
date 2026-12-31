@@ -11,6 +11,8 @@ type trafficAnalysis struct {
 	active    int
 	requests  float64
 	errors    float64
+	bytes     float64
+	received  float64
 	checked   int
 	anomalies []errorAnomaly
 }
@@ -19,6 +21,8 @@ type errorAnomaly struct {
 	bucket
 	baseline float64 // fraction of requests with status >= 400
 }
+
+func (a errorAnomaly) spike() bool { return float64(a.Errors) > a.baseline*float64(a.Requests) }
 
 // analyzeTraffic takes the start of the current bucket by the server clock.
 // The range can cut through its first bucket, and fillBuckets can include
@@ -64,9 +68,13 @@ func analyzeTraffic(timeline []bucket, nowBucket int64) trafficAnalysis {
 		weight = decay*weight + 1
 		result.requests = decay*result.requests + float64(b.Requests)
 		result.errors = decay*result.errors + float64(b.Errors)
+		result.bytes = decay*result.bytes + float64(b.Bytes)
+		result.received = decay*result.received + float64(b.Received)
 	}
 	result.requests /= weight
 	result.errors /= weight
+	result.bytes /= weight
+	result.received /= weight
 	return result
 }
 

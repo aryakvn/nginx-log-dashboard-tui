@@ -102,12 +102,14 @@ func columns(n, w int) (cw int, spans [][2]int) {
 	return cw, spans
 }
 
+// mean rounds up, so that a few errors in a dense series do not vanish.
 func mean(vals []uint64) uint64 {
 	var sum uint64
 	for _, v := range vals {
 		sum += v
 	}
-	return sum / uint64(len(vals))
+	n := uint64(len(vals))
+	return (sum + n - 1) / n
 }
 
 const axisW = 10 // width of the y-axis labels
@@ -137,37 +139,61 @@ func noData(title string) []string {
 	return []string{cBold + title + cReset, " " + cGray + "no data in this period" + cReset}
 }
 
-// vchart is a titled column chart over time, w wide; labels[i] names vals[i].
-// Dense series show the mean per column.
-func vchart(title string, vals []uint64, labels []string, w, height int, color string, fmtV func(uint64) string) []string {
+// Marks for unusual error rates, in the errors chart and the forecast panel.
+const (
+	markSpike = cCrit + "▲" + cReset
+	markDrop  = cGray + "▼" + cReset
+)
+
+const (
+	nextGap = 2 // cells between a chart and its forecast
+	nextW   = 4 // width of the forecast bar and its "next" label
+)
+
+// vchart is a titled column chart over time, w wide; labels[i] names vals[i]
+// and marks[i], if any, is drawn above it. Dense series show the mean per
+// column. The space at the end is for next, the forecast of the interval after
+// the last one; it stays empty when next is negative (unknown).
+func vchart(title string, vals []uint64, labels, marks []string, next float64, w, height int, color string, fmtV func(uint64) string) []string {
 	if len(vals) == 0 {
 		return noData(title)
 	}
-	cw, spans := columns(len(vals), max(w-axisW-1, 10))
+	cw, spans := columns(len(vals), max(w-axisW-1-nextGap-nextW, 10))
 	cols := make([]uint64, len(spans))
 	var maxV uint64
 	for c, s := range spans {
 		cols[c] = mean(vals[s[0]:s[1]])
 		maxV = max(maxV, cols[c])
 	}
+	maxV = max(maxV, uint64(math.Ceil(max(next, 0))))
 	barW := cw
 	if cw >= 3 {
 		barW = cw - 1 // gap between wide bars
 	}
-	out := []string{cBold + title + cReset}
+	head := cBold + title + cReset
+	if next >= 0 {
+		head += cGray + "   █ next: " + forecastText(next, fmtV) + cReset
+	}
+	out := []string{head}
+	if strings.Join(marks, "") != "" {
+		out[0] += "   " + markSpike + " unusual spike  " + markDrop + " unusual drop"
+		out = append(out, padLeft("", axisW+1)+markRow(cw, spans, marks))
+	}
+	block := func(v float64, r int) string { // the part of a bar in row r
+		level := 0.0
+		if maxV > 0 {
+			level = v/float64(maxV)*float64(height) - float64(r-1)
+		}
+		i := int(min(max(level, 0), 1) * 8)
+		if r == 1 && v > 0 {
+			i = max(i, 1) // little is not nothing
+		}
+		return string(lowerBlocks[i])
+	}
 	for r := height; r >= 1; r-- {
 		var sb strings.Builder
 		for _, v := range cols {
-			level := 0.0
-			if maxV > 0 {
-				level = float64(v)/float64(maxV)*float64(height) - float64(r-1)
-			}
-			i := int(min(max(level, 0), 1) * 8)
-			if r == 1 && v > 0 {
-				i = max(i, 1) // little is not nothing
-			}
-			ch := string(lowerBlocks[i])
-			sb.WriteString(strings.Repeat(ch, barW) + strings.Repeat(" ", cw-barW))
+			sb.WriteString(strings.Repeat(block(float64(v), r), barW) + strings.Repeat(" ", cw-barW))
 		}
 		y := ""
 		switch r {
@@ -176,9 +202,33 @@ func vchart(title string, vals []uint64, labels []string, w, height int, color s
 		case 1:
 			y = "0"
 		}
-		out = append(out, cGray+padLeft(y, axisW)+"│"+cReset+color+sb.String()+cReset)
+		out = append(out, cGray+padLeft(y, axisW)+"│"+cReset+color+sb.String()+
+			cGray+strings.Repeat(" ", nextGap)+strings.Repeat(block(next, r), nextW)+cReset)
 	}
-	return append(out, xAxis(cw, spans, labels)...)
+	axis := xAxis(cw, spans, labels)
+	if next >= 0 {
+		gap := cGray + strings.Repeat(" ", nextGap)
+		axis[0] += gap + strings.Repeat("─", nextW) + cReset
+		axis[1] += gap + "next" + cReset
+	}
+	return append(out, axis...)
+}
+
+// markRow puts each mark above the first column of its value.
+func markRow(cw int, spans [][2]int, marks []string) string {
+	var sb strings.Builder
+	for c, s := range spans {
+		mark := " "
+		if c == 0 || spans[c-1][0] != s[0] {
+			for _, m := range marks[s[0]:s[1]] {
+				if m != "" && mark != markSpike { // a spike wins over a drop
+					mark = m
+				}
+			}
+		}
+		sb.WriteString(mark + strings.Repeat(" ", cw-1))
+	}
+	return sb.String()
 }
 
 // heatmap shades vals[row][col] by amount (square-root scale, so quiet cells

@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"math"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -33,6 +35,39 @@ func humanBytes(n uint64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// bitRate is the average rate of n bytes over a time, in network units.
+func bitRate(n uint64, seconds int) string {
+	r := float64(n) * 8 / float64(max(seconds, 1))
+	switch {
+	case r >= 1e9:
+		return fmt.Sprintf("%.2f Gbit/s", r/1e9)
+	case r >= 1e6:
+		return fmt.Sprintf("%.2f Mbit/s", r/1e6)
+	}
+	return fmt.Sprintf("%.1f kbit/s", r/1e3)
+}
+
+// statusName adds the meaning to a status code.
+func statusName(code string) string {
+	n, _ := strconv.Atoi(code)
+	name := http.StatusText(n)
+	switch n { // nginx's own codes
+	case 444:
+		name = "Closed Without Response"
+	case 494:
+		name = "Request Header Too Large"
+	case 495:
+		name = "SSL Certificate Error"
+	case 496:
+		name = "SSL Certificate Required"
+	case 497:
+		name = "HTTP Sent to HTTPS Port"
+	case 499:
+		name = "Client Closed Request"
+	}
+	return strings.TrimSpace(code + " " + name)
 }
 
 func comma(n uint64) string {
@@ -180,7 +215,7 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 	}
 	updated := "never"
 	if !a.updated.IsZero() {
-		updated = a.updated.Format("15:04:05")
+		updated = a.updated.In(a.location()).Format("15:04:05")
 	}
 	pausedTag := ""
 	if a.paused {
@@ -241,6 +276,15 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 	return b.String()
 }
 
+// location is the display timezone.
+func (a *app) location() *time.Location {
+	loc, err := time.LoadLocation(a.tz)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
 func clampInt(v, lo, hi int) int {
 	return max(lo, min(v, hi))
 }
@@ -281,10 +325,7 @@ func (a *app) page(w int) []string {
 	d, o, prev := a.data, a.data.overview, a.data.prev
 	total := o.Requests
 	p := periods[d.view.period]
-	loc, err := time.LoadLocation(a.tz)
-	if err != nil {
-		loc = time.UTC
-	}
+	loc := a.location()
 	colW := w
 	if w >= 90 {
 		colW = (w - 3) / 2
@@ -297,10 +338,21 @@ func (a *app) page(w int) []string {
 	// ---- headline numbers ----
 	n := len(d.timeline)
 	req, errs, bts := make([]uint64, n), make([]uint64, n), make([]uint64, n)
+	recv, gateway := make([]uint64, n), make([]uint64, n)
+	upP95, connP95 := make([]uint64, n), make([]uint64, n) // microseconds
 	labels := make([]string, n)
+	marks := make([]string, n)
+	unusual := map[int64]string{}
+	for _, e := range d.traffic.anomalies {
+		unusual[e.T] = markDrop
+		if e.spike() {
+			unusual[e.T] = markSpike
+		}
+	}
 	trends := make([][]float64, 6)
 	for i, b := range d.timeline {
-		req[i], errs[i], bts[i] = b.Requests, b.Errors, b.Bytes
+		req[i], errs[i], bts[i], marks[i] = b.Requests, b.Errors, b.Bytes, unusual[b.T]
+		recv[i], gateway[i], upP95[i], connP95[i] = b.Received, b.Gateway, uint64(b.UpP95*1e6), uint64(b.ConnP95*1e6)
 		for j, v := range []float64{float64(b.Requests), float64(b.Visitors), pctOf(b.Errors, b.Requests), b.P95,
 			float64(b.Bytes), pctOf(b.Requests-min(b.Human, b.Requests), b.Requests)} {
 			trends[j] = append(trends[j], v)
@@ -324,6 +376,10 @@ func (a *app) page(w int) []string {
 		{"AUTOMATED", fmt.Sprintf("%.1f%%", o.autoPct()), pointsDelta(o, prev, o.autoPct(), prev.autoPct(), false), trends[5]},
 	}, w)...)
 	line(" %sChange is against the previous %s.%s", cGray, p.Label, cReset)
+	if total > 0 {
+		line(" Newest request %s%s%s ago, 95%% of requests stored within %s%s%s", cBold, secs(max(d.newestAge, 0.001)), cReset,
+			cBold, secs(max(d.storeDelay, 0.001)), cReset)
+	}
 
 	// ---- forecast ----
 	per := fmt.Sprintf("%ds", p.Bucket)
@@ -339,9 +395,29 @@ func (a *app) page(w int) []string {
 	add(section(fmt.Sprintf("TRAFFIC  %s(%s, times in %s)", cGray, "last "+p.Label, esc(a.tz)), w)...)
 	add(dateHistogram(d.dates, w)...)
 	add("")
-	add(vchart("Requests per "+per, req, labels, w, 6, cAccent, comma)...)
-	add(vchart("Errors per "+per, errs, labels, w, 3, cCrit, comma)...)
-	add(vchart("Bandwidth per "+per, bts, labels, w, 3, cAccent, humanBytes)...)
+	nextReq, nextErr, nextBytes, nextRecv := d.traffic.requests, d.traffic.errors, d.traffic.bytes, d.traffic.received
+	if d.traffic.active < minActive {
+		nextReq, nextErr, nextBytes, nextRecv = -1, -1, -1, -1
+	}
+	add(vchart("Requests per "+per, req, labels, nil, nextReq, w, 6, cAccent, comma)...)
+	add(vchart("Errors per "+per, errs, labels, marks, nextErr, w, 3, cCrit, comma)...)
+	add(vchart("Sent per "+per, bts, labels, nil, nextBytes, w, 3, cAccent, humanBytes)...)
+	add(vchart("Received per "+per, recv, labels, nil, nextRecv, w, 3, cAccent, humanBytes)...)
+
+	// ---- network ----
+	var received uint64
+	for _, v := range recv {
+		received += v
+	}
+	add(section("NETWORK  "+cGray+"(response bodies sent, whole requests received)", w)...)
+	line(" Sent      %s%s%s average   %s%s%s in the busiest minute", cBold, bitRate(o.Bytes, p.Seconds), cReset, cBold, bitRate(d.peakOut, 60), cReset)
+	line(" Received  %s%s%s average   %s%s%s in the busiest minute", cBold, bitRate(received, p.Seconds), cReset, cBold, bitRate(d.peakIn, 60), cReset)
+	add("", cBold+"CDN edges"+cReset+cGray+"  (address connected to nginx; without a CDN, the visitor)"+cReset)
+	groupTable(line, d.edges, "ADDRESS", total, w)
+	add("", cBold+"Client networks"+cReset+cGray+"  (IPv4 /24, IPv6 /48)"+cReset)
+	groupTable(line, d.networks, "NETWORK", total, w)
+	add("")
+	add(rankBars("Clients using most bandwidth", items(d.talkers, "(unknown)"), o.Bytes, w, humanBytes)...)
 
 	// ---- visitors ----
 	add(section("SOURCE COUNTRIES  "+cGray+"(GeoIP lookup of the visitor's IP)", w)...)
@@ -364,9 +440,11 @@ func (a *app) page(w int) []string {
 	pair(rankBars("Most requested paths", items(d.topPaths, "(none)"), total, colW, comma),
 		rankBars("Paths using most bandwidth", items(d.heavyPaths, "(none)"), o.Bytes, colW, humanBytes))
 	pair(rankBars("Referring sites  "+cGray+"(own hosts excluded)", items(d.referrers, "(none)"), total, colW, comma),
-		rankBars("Hosts", items(d.hosts, "(none)"), total, colW, comma))
+		rankBars("Cache"+cacheHitRate(d.cacheDist), items(d.cacheDist, "not cached"), total, colW, comma))
 	pair(rankBars("Methods", items(d.methods, "(malformed)"), total, colW, comma),
-		rankBars("Cache", items(d.cacheDist, "not cached"), total, colW, comma))
+		rankBars("Protocols", items(d.protocols, "(malformed)"), total, colW, comma))
+	add("", cBold+"Hosts"+cReset)
+	groupTable(line, d.hosts, "HOST", total, w)
 
 	// ---- latency ----
 	add(section("LATENCY  "+cGray+"(request_time — nginx total handling time)", w)...)
@@ -374,6 +452,19 @@ func (a *app) page(w int) []string {
 	add(latencyHeatmap(d, labels, w)...)
 	add("", cBold+"Where the time goes"+cReset+cGray+"  (paths by summed request_time)"+cReset)
 	pathTable(line, d.costPaths, w, true)
+
+	// ---- upstream ----
+	var failed uint64
+	for _, v := range gateway {
+		failed += v
+	}
+	add(section("UPSTREAM  "+cGray+"(the servers behind nginx)", w)...)
+	line(" Handles %s%.1f%%%s of requests, %s%s%s on average   Gateway errors %s%s%s",
+		cBold, pctOf(o.UpstreamReq, total), cReset, cBold, secs(o.AvgUpstream), cReset, cBold, comma(failed), cReset)
+	add("")
+	add(vchart("Gateway errors per "+per+"  "+cReset+cGray+"(502, 503, 504)", gateway, labels, nil, -1, w, 3, cCrit, comma)...)
+	add(vchart("Response time p95 per "+per, upP95, labels, nil, -1, w, 3, cAccent, micros)...)
+	add(vchart("Connect time p95 per "+per+"  "+cReset+cGray+"(new connections only)", connP95, labels, nil, -1, w, 3, cAccent, micros)...)
 
 	// ---- errors ----
 	add(section("ERRORS  "+cGray+"(status >= 400)", w)...)
@@ -386,6 +477,7 @@ func (a *app) page(w int) []string {
 	codes := items(d.statuses, "?")
 	for i := range codes {
 		codes[i].color = statusColor(codes[i].label)
+		codes[i].label = statusName(codes[i].label)
 	}
 	add("")
 	add(rankBars("Status codes", codes, total, colW, comma)...)
@@ -398,8 +490,7 @@ func (a *app) page(w int) []string {
 
 	// ---- load ----
 	add(section("LOAD", w)...)
-	line(" Average %s%.1f%s req/s   Upstream handles %.1f%% of requests, %s on average",
-		cBold, o.AvgRPS, cReset, pctOf(o.UpstreamReq, total), secs(o.AvgUpstream))
+	line(" Average %s%.1f%s req/s", cBold, o.AvgRPS, cReset)
 	if len(d.busiest) > 0 && o.AvgRPS > 0 {
 		line(" Busiest minute is %.1f times the average minute", float64(d.busiest[0].Value)/(o.AvgRPS*60))
 	}
@@ -444,11 +535,11 @@ func twoCol(left, right []string, colW, w int) []string {
 
 // ------------------------------------------------------------------ panels --
 
-func forecastCount(value float64) string {
+func forecastText(value float64, fmtV func(uint64) string) string {
 	if value > 0 && value < 1 {
 		return "<1"
 	}
-	return comma(uint64(math.Round(value)))
+	return fmtV(uint64(math.Round(value)))
 }
 
 func renderForecast(line func(string, ...any), t trafficAnalysis, loc *time.Location, w int) {
@@ -456,8 +547,8 @@ func renderForecast(line func(string, ...any), t trafficAnalysis, loc *time.Loca
 		line(" %sActive buckets  %d of %d needed%s", cGray, t.active, minActive, cReset)
 	} else {
 		rate := 100 * t.errors / t.requests
-		requests := cBold + forecastCount(t.requests) + cReset
-		errors := fmt.Sprintf("%s%s%s (%.2f%%)", cBold+errColor(rate), forecastCount(t.errors), cReset, rate)
+		requests := cBold + forecastText(t.requests, comma) + cReset
+		errors := fmt.Sprintf("%s%s%s (%.2f%%)", cBold+errColor(rate), forecastText(t.errors, comma), cReset, rate)
 		summary := fmt.Sprintf(" Requests %s   Errors %s", requests, errors)
 		if visibleLen(summary) > w {
 			line(" Requests %s", requests)
@@ -478,9 +569,9 @@ func renderForecast(line func(string, ...any), t trafficAnalysis, loc *time.Loca
 			a := t.anomalies[i]
 			when := time.Unix(a.T, 0).In(loc).Format("Jan 02 15:04:05")
 			actual := pctOf(a.Errors, a.Requests)
-			direction := cCrit + "spike" + cReset
-			if actual < 100*a.baseline {
-				direction = cGray + "drop " + cReset
+			direction := markSpike + " spike"
+			if !a.spike() {
+				direction = markDrop + " drop "
 			}
 			rates := fmt.Sprintf("%.2f%% vs %.2f%% usual", actual, 100*a.baseline)
 			counts := fmt.Sprintf("%s/%s errors", comma(a.Errors), comma(a.Requests))
@@ -558,6 +649,45 @@ func compact(n uint64) string {
 }
 
 func errCell(pct float64) string { return fmt.Sprintf("%s%5.1f%%%s", errColor(pct), pct, cReset) }
+
+func micros(v uint64) string { return secs(float64(v) / 1e6) }
+
+// cacheHitRate is a title suffix: requests answered from the cache, among
+// those that went through it.
+func cacheHitRate(rows []kvRow) string {
+	var hit, all uint64
+	for _, r := range rows {
+		switch r.Key {
+		case "not cached":
+			continue
+		case "HIT", "STALE", "UPDATING", "REVALIDATED":
+			hit += r.Value
+		}
+		all += r.Value
+	}
+	if all == 0 {
+		return ""
+	}
+	return fmt.Sprintf("  %s(hit rate %.1f%%)", cGray, pctOf(hit, all))
+}
+
+func groupTable(line func(string, ...any), rows []groupRow, name string, total uint64, w int) {
+	if len(rows) == 0 {
+		line(" %sno data in this period%s", cGray, cReset)
+		return
+	}
+	lw := clampInt(w-76, 17, 39) // 17 fits 80 columns
+	line(" %s%-*s %10s %6s %9s %10s %8s %6s %6s%s", cGray, lw, name, "REQUESTS", "SHARE", "VISITORS", "SENT", "P95", "4XX%", "5XX%", cReset)
+	for _, e := range rows { // the first row is the largest
+		key := esc(e.Key)
+		if key == "" {
+			key = "(none)"
+		}
+		line(" %s %10s %5.1f%% %9s %10s %8s %s %s  %s", pad(trunc(key, lw), lw), comma(e.Requests), min(pctOf(e.Requests, total), 100),
+			comma(e.Visitors), humanBytes(e.Bytes), secs(e.P95RT), errCell(e.Pct4xx), errCell(e.Pct5xx),
+			hbar(e.Requests, rows[0].Requests, max(w-lw-66, 8), cAccent))
+	}
+}
 
 func renderCountries(line func(string, ...any), d snapshot, w int) {
 	if len(d.countries) == 0 {

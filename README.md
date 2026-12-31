@@ -210,18 +210,20 @@ docker compose --profile udp run --rm dashboard
 
 | Panel | What it shows |
 |---|---|
-| **Headline numbers** | requests, visitors, error rate, p95 latency, bandwidth and automated share, each with its trend and the change against the previous period |
+| **Headline numbers** | requests, visitors, error rate, p95 latency, bandwidth and automated share, each with its trend and the change against the previous period; age of the newest request and how long logs take to be stored |
 | **Forecast** | expected requests, errors and error rate for the next interval, plus the three most recent error-rate anomalies |
 | **Requests by date** | horizontal histogram, one row per day (7d, 30d), hour or minutes, split into ok / 4xx / 5xx, with visitors and error % |
-| **Traffic over time** | requests, errors and bandwidth in fine steps; empty buckets stay visible as gaps |
+| **Traffic over time** | requests, errors, bytes sent and bytes received in fine steps, each ending with a gray bar for the forecast of the next interval; empty buckets stay visible as gaps. The errors chart marks unusual error rates with ▲ (spike) and ▼ (drop) |
+| **Network** | average and busiest-minute bit rate in each direction; requests, share, visitors, bytes, p95 latency, 4xx % and 5xx % per CDN edge and per client network (/24, /48); clients using most bandwidth. Rates count response bodies and whole requests, without response headers, TLS or TCP overhead |
 | **Source countries** | requests, share, unique visitors, bytes, p95 latency and error % per country (needs [GeoIP](#geoip)) |
 | **Devices** | device type, operating system, browser, and the names of bots, scripts and apps |
 | **When people visit** | weekday × hour heatmap of the last 7 days (30 for the 30d range) |
 | **Top source IPs** | top 15 visitors with country, requests, distinct paths, latency, error % |
-| **Content** | most requested paths, paths using most bandwidth, referring sites, hosts, methods, cache status |
+| **Content** | most requested paths, paths using most bandwidth, referring sites, cache status and hit rate, methods, protocols, and the health of each host |
 | **Latency** | percentiles, response times over time as a heatmap, and the paths that consume most of the total handling time |
+| **Upstream** | share and average time of requests passed to a backend; gateway errors (502, 503, 504), response time and connect time over time |
 | **Errors** | status classes and codes, top error paths and clients, and likely scanners (mostly 4xx, on many different paths) |
-| **Load** | average rate, upstream share, busiest minutes |
+| **Load** | average rate, busiest minutes |
 
 Press `f` to limit the whole page to humans or to automated traffic.
 
@@ -248,7 +250,7 @@ The page refreshes every `REFRESH_INTERVAL` (default 5 s).
 The forecast covers one traffic chart interval, from 10 seconds on the 15m
 range to 6 hours on the 30d range. On the default 1h range it covers 30 seconds.
 The dashboard uses the last 20 complete intervals and needs traffic in at
-least six. It averages request and error counts separately, giving each older
+least six. It averages request counts, error counts and bytes in each direction separately, giving each older
 interval 80% of the weight of the next one. Gaps after traffic starts count
 as zero volume. Errors include all HTTP statuses of 400 or higher.
 
