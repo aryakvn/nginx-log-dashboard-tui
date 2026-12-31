@@ -1,9 +1,6 @@
 package main
 
-import (
-	"math"
-	"strings"
-)
+import "math"
 
 const (
 	historyWindow = 20
@@ -23,17 +20,17 @@ type errorAnomaly struct {
 	baseline float64 // fraction of requests with status >= 400
 }
 
-// analyzeTraffic uses the server clock. The range can cut through its first
-// bucket, and fillBuckets can include timestamps ahead of the current bucket.
-func analyzeTraffic(timeline []bucket, nowBucket string) trafficAnalysis {
+// analyzeTraffic takes the start of the current bucket by the server clock.
+// The range can cut through its first bucket, and fillBuckets can include
+// timestamps ahead of the current bucket.
+func analyzeTraffic(timeline []bucket, nowBucket int64) trafficAnalysis {
 	var result trafficAnalysis
 	if len(timeline) < 2 {
 		return result
 	}
-	now, _, _ := strings.Cut(nowBucket, ".")
 	complete := timeline[1:]
 	for i, b := range complete {
-		if b.Time >= now {
+		if b.T >= nowBucket {
 			complete = complete[:i]
 			break
 		}

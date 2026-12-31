@@ -22,8 +22,8 @@
 - **Two ingestion modes:** UDP syslog straight from nginx (fire-and-forget, zero
   hot-path latency), or a rotation-aware tailer for read-only mounted log files.
 - **Terminal dashboard:** one scrollable page with request and error forecasts,
-  error-rate anomalies, traffic histograms, status/country breakdowns, latency
-  percentiles, top IPs and paths, errors and load.
+  error-rate anomalies, traffic by date, source countries, devices and bots, latency
+  heatmap, top IPs and paths, errors and likely scanners.
 - **CDN-aware:** stores the real visitor IP from `X-Forwarded-For` *and* the CDN
   edge address, so countries and top-IP panels reflect real visitors.
 - **GeoIP built in:** a dependency-free `.mmdb` reader. The database is downloaded
@@ -114,12 +114,14 @@ makes it safe against log injection:
 The collector stores both addresses:
 
 - **`client_ip`**, the real visitor: the first *public* IP in `X-Forwarded-For`,
-  falling back to the first XFF entry, then `remote_addr`. Private ranges
+  falling back to the first valid XFF address, then `remote_addr`. Ports
+  (`1.2.3.4:5678`) are stripped and entries that are not addresses are ignored. Private ranges
   (RFC 1918, CGNAT, loopback, link-local, IPv6 ULA) are never taken as the visitor.
 - **`cdn_ip`**: always `remote_addr`, i.e. the CDN edge node.
 
 Countries are resolved from `client_ip`, never from the edge. Make sure your CDN
-sends `X-Forwarded-For`. Cloudflare does by default; Fastly, CloudFront and Akamai
+sends `X-Forwarded-For`, and that it overwrites or validates what the client sent:
+the leftmost entry is otherwise client-controlled and can be forged. Cloudflare does by default; Fastly, CloudFront and Akamai
 support it, so enable it there and verify.
 
 ## Ingestion modes
@@ -137,6 +139,14 @@ access_log syslog:server=10.0.0.5:5140,tag=nginx,facility=local0 json_all;
 Compose publishes UDP `5140` (change it with `UDP_PORT`). Many nginx hosts can
 share one collector. No log rotation is involved.
 
+> **Restrict access to this port.** Syslog over UDP has no authentication: anyone
+> who can reach it can insert log rows. Bind it to a private address
+> (`UDP_PORT=10.0.0.5:5140` in `.env`) or firewall it. Docker's published ports
+> bypass `ufw` rules.
+
+Packets are timestamped by nginx; a time more than a day away from the collector's
+clock is replaced by the receive time.
+
 ### Mounted log files
 
 ```nginx
@@ -147,6 +157,7 @@ access_log /var/log/nginx/access.json json_all;
 # .env
 NGINX_LOG_DIR=/var/log/nginx           # host path, mounted read-only
 LOG_FILES=/var/log/nginx/access.json   # container path(s), comma-separated
+NGINX_LOG_GID=4                        # host group that may read the logs (adm)
 ```
 
 ```bash
@@ -160,7 +171,8 @@ it starts at the end of the file; set `START_FROM_BEGINNING=true` to import hist
 **Log rotation:** both styles are supported, and
 [`deploy/logrotate-nginx-json`](deploy/logrotate-nginx-json) is a ready-made policy.
 
-- `copytruncate` (recommended): the shrink is detected and reading restarts at 0.
+- `copytruncate` (recommended): the shrink, or changed first bytes if the file has
+  already grown back, is detected and reading restarts at 0.
   No `USR1` needed.
 - `create` / rename: the inode change is detected and reading restarts at 0;
   nginx reopens its log on `USR1` in `postrotate`.
@@ -198,17 +210,25 @@ docker compose --profile udp run --rm dashboard
 
 | Panel | What it shows |
 |---|---|
-| **Metrics** | requests, unique visitors, countries, volume, avg rps, peak minute, 4xx/5xx and error %, latency avg/p95/p99, upstream share |
-| **Forecast** | expected requests, errors and error rate for the next interval, plus the three most recent error-rate anomalies (UTC) |
-| **Traffic over time** | requests, errors and bandwidth histograms (UTC); empty buckets stay visible as gaps |
-| **Breakdown** | donut charts for status classes, countries, methods and cache status |
-| **Latency** | p50/p90/p95/p99/max of `request_time` and upstream time, connect time, response-time histogram, slowest paths |
-| **Hour of day** | requests per hour, in `DASH_TZ` |
+| **Headline numbers** | requests, visitors, error rate, p95 latency, bandwidth and automated share, each with its trend and the change against the previous period |
+| **Forecast** | expected requests, errors and error rate for the next interval, plus the three most recent error-rate anomalies |
+| **Requests by date** | horizontal histogram, one row per day (7d, 30d), hour or minutes, split into ok / 4xx / 5xx, with visitors and error % |
+| **Traffic over time** | requests, errors and bandwidth in fine steps; empty buckets stay visible as gaps |
+| **Source countries** | requests, share, unique visitors, bytes, p95 latency and error % per country (needs [GeoIP](#geoip)) |
+| **Devices** | device type, operating system, browser, and the names of bots, scripts and apps |
+| **When people visit** | weekday × hour heatmap of the last 7 days (30 for the 30d range) |
 | **Top source IPs** | top 15 visitors with country, requests, distinct paths, latency, error % |
-| **Top countries** | requests, unique visitors, bytes, latency, error % |
-| **Paths & status codes** | top paths and status-code distribution |
-| **Errors** | top error paths and error source IPs (scanners show up here immediately) |
-| **Load** | avg rate, peak minute, load factor, busiest minutes, method / scheme / host split |
+| **Content** | most requested paths, paths using most bandwidth, referring sites, hosts, methods, cache status |
+| **Latency** | percentiles, response times over time as a heatmap, and the paths that consume most of the total handling time |
+| **Errors** | status classes and codes, top error paths and clients, and likely scanners (mostly 4xx, on many different paths) |
+| **Load** | average rate, upstream share, busiest minutes |
+
+Press `f` to limit the whole page to humans or to automated traffic.
+
+**Device detection** reads the stored `User-Agent` at query time, so it also covers
+rows collected before you upgraded. It is a best guess: user agents can be faked,
+iPads on iPadOS 13 or later identify as a Mac and count as desktops, and native
+apps using a plain HTTP library count as automated.
 
 | Key | Action |
 |---|---|
@@ -216,6 +236,7 @@ docker compose --profile udp run --rm dashboard
 | `PgUp` `PgDn` / `space` `b` | page |
 | `g` `G` | top / end |
 | `←` `→` / `1`–`7` | time range: 15m, 1h (default), 6h, 12h, 24h, 7d, 30d |
+| `f` | traffic: all, humans, automated |
 | `r` | refresh now |
 | `p` | pause auto-refresh |
 | `q` | quit |
@@ -240,6 +261,8 @@ sampling noise. A surge in requests with the usual error rate won't trigger
 an alert. The panel shows how many intervals were flagged and compares the
 latest unusual rates with their baselines.
 
+Both follow the `f` traffic filter, and anomaly times are in `DASH_TZ`.
+
 ## Configuration
 
 All settings are environment variables. Copy [`.env.example`](.env.example) to `.env`.
@@ -256,7 +279,7 @@ All settings are environment variables. Copy [`.env.example`](.env.example) to `
 | `OFFSETS_FILE` | `/data/offsets.json` | persisted file offsets |
 | `BATCH_SIZE` | `1000` | rows per insert |
 | `FLUSH_INTERVAL` | `2s` | max delay before an insert |
-| `QUEUE_LIMIT` | `200000` | re-queue cap during ClickHouse outages (oldest rows dropped and counted) |
+| `QUEUE_LIMIT` | `200000` | UDP mode: rows kept during ClickHouse outages (oldest dropped and counted). File mode pauses reading instead |
 | `GEOIP_DB` | *(empty; compose: `/data/GeoLite2-Country.mmdb`)* | `.mmdb` path; empty disables country lookup |
 | `GEOIP_URL` | *(empty; compose: `https://git.io/GeoLite2-Country.mmdb`)* | downloaded to `GEOIP_DB` on start if that file is missing |
 | `STATS_INTERVAL` | `30s` | how often the stats line is logged |
@@ -265,7 +288,7 @@ All settings are environment variables. Copy [`.env.example`](.env.example) to `
 
 | Variable | Default | Description |
 |---|---|---|
-| `DASH_TZ` | `UTC` | timezone of the hour-of-day panel (e.g. `Europe/Berlin`); everything else is UTC |
+| `DASH_TZ` | `UTC` | timezone of all times on the dashboard (e.g. `Europe/Berlin`); storage is always UTC. An unknown name stops the dashboard at startup |
 | `REFRESH_INTERVAL` | `5s` | auto-refresh interval |
 
 **Shared**
@@ -273,9 +296,9 @@ All settings are environment variables. Copy [`.env.example`](.env.example) to `
 | Variable | Default | Description |
 |---|---|---|
 | `CLICKHOUSE_URL` | `http://clickhouse:8123` | HTTP endpoint |
-| `CLICKHOUSE_DATABASE` | `nginx` | database |
-| `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | credentials |
-| `CLICKHOUSE_TABLE` | `logs` | table |
+| `CLICKHOUSE_DATABASE` | `nginx` | database, created on ClickHouse's first start |
+| `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | credentials; compose requires a password |
+| `CLICKHOUSE_TABLE` | `logs` | table, created on ClickHouse's first start |
 
 ## Data model & queries
 
@@ -339,15 +362,17 @@ deploy/             logrotate policy for file mode
 ```
 
 The GeoIP tests need MaxMind's test databases (see the header of
-`internal/mmdb/mmdb_test.go`) and skip if they are absent.
+`internal/mmdb/mmdb_test.go`) and skip if they are absent. The dashboard's SQL is
+tested against a real ClickHouse with this schema when `CLICKHOUSE_TEST_URL` (and
+`CLICKHOUSE_TEST_PASSWORD`) are set.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `cGray`, `hbar` or `countryLabel` redeclared | Check for files left over from another branch. On `main`, Docker excludes `cmd/dashboard/charts.go` and `cmd/dashboard/countries.go` via `.dockerignore`. For a direct Go build, use a clean checkout in a separate directory to preserve local changes. |
 | `clickhouse unreachable`, then retries | ClickHouse is still starting; batches are re-queued and flushed once it answers. If it persists, check `docker compose logs clickhouse` and the credentials in `.env`. |
 | No rows after deploy (file mode) | Reading starts at the end of the file. Set `START_FROM_BEGINNING=true` to import history. |
+| `cannot read log file ... permission denied` | Set `NGINX_LOG_GID` to the numeric group of the log file (`stat -c %g <file>`) and recreate the collector. |
 | Country panels empty | GeoIP download failed or `GEOIP_DB` is unset. Check the collector logs; see [GeoIP](#geoip). |
 | Country wrong for some visitors | The CDN isn't sending `X-Forwarded-For` for those requests. |
 | Dashboard shows `disconnected` | Run it with `docker compose --profile udp run --rm dashboard` so it reaches `clickhouse:8123` on the compose network. |
