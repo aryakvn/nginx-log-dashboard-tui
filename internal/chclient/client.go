@@ -55,20 +55,13 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Exec runs a statement (CREATE TABLE, ALTER, ...) and discards the result.
-func (c *Client) Exec(ctx context.Context, query string) error {
-	respBody, err := c.query(ctx, query, "", nil)
-	if err != nil {
-		return err
-	}
-	respBody.Close()
-	return nil
-}
-
 // QueryRows runs a SELECT and returns one map per row (values as strings —
 // ClickHouse JSON renders numbers/strings alike; enough for a dashboard).
+// ctx alone limits its time.
 func (c *Client) QueryRows(ctx context.Context, query string) ([]map[string]string, error) {
-	body, err := c.query(ctx, query+"\n FORMAT JSONEachRow", "", nil)
+	// The server stops a query whose client is gone only when both are set.
+	const params = "&readonly=2&cancel_http_readonly_queries_on_client_close=1"
+	body, err := c.query(ctx, http.DefaultClient, query+"\n FORMAT JSONEachRow", params, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +107,7 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 	}
 	insert := fmt.Sprintf(
 		"INSERT INTO %s.%s FORMAT JSONEachRow",
-		quoteIdent(c.database), quoteIdent(table),
+		QuoteIdent(c.database), QuoteIdent(table),
 	)
 	// The table is partitioned by day: without lifting the 100-partition cap,
 	// a batch of old log lines would be rejected on every retry.
@@ -128,7 +121,7 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
-		body, err := c.query(ctx, insert, params, payload.Bytes())
+		body, err := c.query(ctx, c.hc, insert, params, payload.Bytes())
 		if err != nil {
 			lastErr = err
 			continue
@@ -140,7 +133,7 @@ func (c *Client) InsertJSONEachRow(ctx context.Context, table string, rows [][]b
 }
 
 // query POSTs a statement; params is appended to the URL ("&name=value...").
-func (c *Client) query(ctx context.Context, query, params string, body []byte) (io.ReadCloser, error) {
+func (c *Client) query(ctx context.Context, hc *http.Client, query, params string, body []byte) (io.ReadCloser, error) {
 	u := c.baseURL + "/?database=" + url.QueryEscape(c.database) +
 		"&default_format=JSONEachRow" +
 		"&input_format_skip_unknown_fields=1" +
@@ -159,7 +152,7 @@ func (c *Client) query(ctx context.Context, query, params string, body []byte) (
 	}
 	c.setAuth(req)
 	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
-	resp, err := c.hc.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +170,7 @@ func (c *Client) setAuth(req *http.Request) {
 	}
 }
 
-func quoteIdent(s string) string {
-	return "`" + strings.ReplaceAll(s, "`", "\\`") + "`"
-}
+var identEscapes = strings.NewReplacer(`\`, `\\`, "`", "\\`")
+
+// QuoteIdent quotes a database, table or column name for use in SQL.
+func QuoteIdent(s string) string { return "`" + identEscapes.Replace(s) + "`" }

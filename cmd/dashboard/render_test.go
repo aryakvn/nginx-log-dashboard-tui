@@ -74,7 +74,7 @@ func TestPageRender(t *testing.T) {
 				}
 				for _, l := range lines {
 					if visibleLen(l) > size[0] {
-						t.Fatalf("size %v: line exceeds width: %q", size, visibleLen(l))
+						t.Fatalf("size %v: line exceeds width: %q", size, l)
 					}
 				}
 				if a.scroll < 0 || a.scroll > len(a.page(size[0])) {
@@ -236,7 +236,7 @@ func TestCountryLabel(t *testing.T) {
 }
 
 func TestTrafficKeyCyclesFilter(t *testing.T) {
-	a := &app{fetching: true}
+	a := &app{cancel: func() {}}
 	for _, want := range []int{1, 2, 0} {
 		if a.handleKey("f", dashConfig{}, make(chan struct{}, 1)); a.view.traffic != want {
 			t.Fatalf("traffic = %d, want %d", a.view.traffic, want)
@@ -262,11 +262,123 @@ func TestSplitKeys(t *testing.T) {
 		{"jj", []string{"j", "j"}, ""},
 		{"\x1b[B\x1b[6~\x1bOAq", []string{"\x1b[B", "\x1b[6~", "\x1bOA", "q"}, ""},
 		{"\x1b[<65;10;20M\x1b[<65;1", []string{"\x1b[<65;10;20M"}, "\x1b[<65;1"},
-		{"\x1b", []string{"\x1b"}, ""}, // the Esc key itself
+		{"j\x1b", []string{"j"}, "\x1b"},               // Esc, or a sequence cut after its first byte
+		{"\x1bq", []string{"\x1b", "q"}, ""},           // Esc, then q
+		{"\x1b\x1b[B", []string{"\x1b", "\x1b[B"}, ""}, // Esc, then an arrow
 	} {
 		keys, rest := splitKeys([]byte(tc.in))
 		if !slices.Equal(keys, tc.keys) || string(rest) != tc.rest {
 			t.Errorf("splitKeys(%q) = %q, %q", tc.in, keys, rest)
+		}
+	}
+	if (&app{}).handleKey("\x1b", dashConfig{}, make(chan struct{}, 1)) {
+		t.Error("Esc must not quit")
+	}
+}
+
+func TestWeekDays(t *testing.T) {
+	for i, p := range periods {
+		want := 7
+		if p.Label == "30d" {
+			want = 28
+		}
+		if got := weekDays(i); got != want {
+			t.Errorf("weekDays(%s) = %d, want %d", p.Label, got, want)
+		}
+	}
+}
+
+func TestRefreshDue(t *testing.T) {
+	for _, tc := range []struct {
+		period int
+		ago    time.Duration
+		connOK bool
+		paused bool
+		want   bool
+	}{
+		{defaultPeriod, 0, true, false, true},
+		{5, 55 * time.Second, true, false, false},
+		{5, time.Minute - time.Millisecond, true, false, true}, // a tick can come slightly early
+		{6, 4 * time.Minute, true, false, false},
+		{6, 5 * time.Minute, true, false, true},
+		{6, time.Second, false, false, true}, // reconnect soon
+		{6, time.Hour, true, true, false},
+	} {
+		a := &app{view: view{period: tc.period}, started: time.Now().Add(-tc.ago), connOK: tc.connOK, paused: tc.paused}
+		if got := a.refreshDue(); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
+// Changing the view stops the running queries and fetches again, without an error.
+func TestViewChangeCancelsFetch(t *testing.T) {
+	var hang atomic.Bool
+	hang.Store(true)
+	started := make(chan struct{}, 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		if r.URL.Path != "/ping" && hang.Load() {
+			started <- struct{}{}
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+	redraw := make(chan struct{}, 1)
+	a := &app{ch: chclient.New(srv.URL, "nginx", "", ""), db: "nginx", table: "logs", tz: "UTC", redraw: redraw}
+	go a.refresh(dashConfig{})
+	<-started
+	hang.Store(false)
+	a.handleKey("2", dashConfig{}, make(chan struct{}, 1))
+	for deadline := time.After(10 * time.Second); ; {
+		select {
+		case <-redraw:
+		case <-deadline:
+			t.Fatal("no data for the new view")
+		}
+		a.mu.Lock()
+		lastErr, done := a.lastErr, a.data.view.period == 1
+		a.mu.Unlock()
+		if lastErr != "" {
+			t.Fatalf("error shown: %s", lastErr)
+		}
+		if done {
+			return
+		}
+	}
+}
+
+// The heatmap's week is scanned once and kept, but not for another filter; the
+// filter covers the week only when the heatmap is fetched with it.
+func TestWeekIsReused(t *testing.T) {
+	var weeks, wideFilters atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "toDayOfWeek") {
+			weeks.Add(1)
+			io.WriteString(w, `{"d":1,"h":2,"c":"5"}`)
+		}
+		if strings.Contains(string(body), " - INTERVAL 604800 SECOND") {
+			wideFilters.Add(1)
+		}
+	}))
+	defer srv.Close()
+	a := &app{ch: chclient.New(srv.URL, "nginx", "", ""), db: "nginx", table: "logs", tz: "UTC", redraw: make(chan struct{}, 1)}
+	for i, tc := range []struct {
+		view           view
+		weeks, filters int32
+	}{
+		{view{0, 0}, 1, 0},
+		{view{0, 0}, 1, 0},
+		{view{1, 0}, 1, 0}, // same days, same filter
+		{view{1, 1}, 2, 1},
+		{view{1, 1}, 2, 1},
+		{view{6, 1}, 3, 1}, // 28 days; its filter covers 60
+	} {
+		a.view = tc.view
+		a.refresh(dashConfig{})
+		if weeks.Load() != tc.weeks || wideFilters.Load() != tc.filters || a.data.week[0][2] != 5 || a.lastErr != "" {
+			t.Errorf("step %d: %d week queries, %d wide filters, week %v, error %q", i, weeks.Load(), wideFilters.Load(), a.data.week[0], a.lastErr)
 		}
 	}
 }
@@ -280,12 +392,15 @@ func TestQueriesBoundTheFuture(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		n.Add(1)
-		if strings.Contains(string(body), "FROM nginx.logs") && !strings.Contains(string(body), "+ INTERVAL 5 MINUTE") {
+		if strings.Contains(string(body), "my-logs") && !strings.Contains(string(body), "FROM `nginx`.`my-logs` WHERE") {
+			t.Errorf("table name not quoted: %s", body)
+		}
+		if strings.Contains(string(body), "my-logs") && !strings.Contains(string(body), "+ INTERVAL 5 MINUTE") {
 			t.Errorf("query without upper bound: %s", body)
 		}
 	}))
 	defer srv.Close()
-	a := &app{ch: chclient.New(srv.URL, "nginx", "", ""), db: "nginx", table: "logs", tz: "UTC", redraw: make(chan struct{}, 1)}
+	a := &app{ch: chclient.New(srv.URL, "nginx", "", ""), db: "nginx", table: "my-logs", tz: "UTC", redraw: make(chan struct{}, 1)}
 	a.refresh(dashConfig{})
 	if a.lastErr != "" || n.Load() < 15 {
 		t.Fatalf("refresh: %d queries, error %q", n.Load(), a.lastErr)

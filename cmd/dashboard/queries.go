@@ -3,13 +3,15 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"nginxloganalytics/internal/chclient"
 )
 
 // ------------------------------------------------------------ data shapes --
@@ -129,6 +131,7 @@ type snapshot struct {
 	dates      []dateRow
 	latHeat    [len(latBuckets)][]uint64 // [latency bucket][timeline bucket]
 	week       [7][24]uint64             // [Monday..Sunday][hour]
+	weekAt     time.Time                 // when week was fetched
 	topIPs     []ipRow
 	countries  []countryRow
 	latency    latencyStats
@@ -160,40 +163,51 @@ type snapshot struct {
 
 // ---------------------------------------------------------------- fetching --
 
+// weekReuse is how long the weekday heatmap is kept: it scans days of data
+// where a short range needs minutes.
+const weekReuse = 5 * time.Minute
+
 func (a *app) refresh(cfg dashConfig) {
 	a.mu.Lock()
-	if a.fetching { // the running fetch re-runs itself if the view changed
+	if a.cancel != nil { // the running fetch re-runs itself if the view changed
 		a.mu.Unlock()
 		return
 	}
-	a.fetching = true
 	v := a.view
+	limit := 30 * time.Second
+	if periods[v.period].Every > 0 {
+		limit = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	a.cancel, a.started = cancel, time.Now()
+	s := &snapshot{view: v}
+	if old := &a.data; old.view.traffic == v.traffic && weekDays(old.view.period) == weekDays(v.period) && time.Since(old.weekAt) < weekReuse {
+		s.week, s.weekAt = old.week, old.weekAt
+	}
 	a.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	s := &snapshot{view: v}
 	err := a.ch.Ping(ctx)
 	connOK := err == nil
 	if err != nil {
 		err = fmt.Errorf("clickhouse unreachable: %w", err)
-	} else {
-		err = a.fetchAll(ctx, s)
+	} else if err = a.fetchAll(ctx, s); errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("the %s range took longer than %s", periods[v.period].Label, limit)
 	}
 
 	a.mu.Lock()
-	stale := a.view != v
-	a.connOK = connOK
-	if err != nil {
-		a.lastErr = err.Error()
-		log.Printf("refresh: %v", err)
-	} else if !stale {
-		a.data = *s
-		a.updated = time.Now()
-		a.lastErr = ""
+	stale := a.view != v || ctx.Err() == context.Canceled // canceled: changed, maybe back again
+	if !stale {
+		a.connOK = connOK
+		if err != nil {
+			a.lastErr = err.Error()
+		} else {
+			a.data = *s
+			a.updated = time.Now()
+			a.lastErr = ""
+		}
 	}
-	a.fetching = false
+	a.cancel = nil
 	a.mu.Unlock()
 	if stale {
 		go a.refresh(cfg)
@@ -221,7 +235,7 @@ func (a *app) fetchAll(ctx context.Context, s *snapshot) error {
 		return err
 	}
 	jobs := []func() error{
-		f.overview, f.previous, f.previousHuman, f.timeline, f.timelineHuman, f.clients, f.dates, f.latHeat, f.week, f.countries, f.latency, f.costPaths, f.errPaths, f.scanners, f.peaks, f.delivery,
+		f.overview, f.previous, f.previousHuman, f.timeline, f.timelineHuman, f.clients, f.dates, f.latHeat, f.countries, f.latency, f.costPaths, f.errPaths, f.scanners, f.peaks, f.delivery,
 		func() error { return f.ips(&s.topIPs, false, 15) },
 		func() error { return f.ips(&s.errIPs, true, 12) },
 		func() error {
@@ -243,6 +257,9 @@ func (a *app) fetchAll(ctx context.Context, s *snapshot) error {
 		func() error {
 			return f.kv(&s.busiest, fmt.Sprintf("formatDateTime(ts, '%%Y-%%m-%%d %%H:%%i', '%s')", f.tz()), "count()", "", 8)
 		},
+	}
+	if s.weekAt.IsZero() {
+		jobs = append(jobs, f.week)
 	}
 	errs := make(chan error, len(jobs))
 	sem := make(chan struct{}, 4)
@@ -304,7 +321,7 @@ func (f *fetcher) tz() string { return sqlString.Replace(f.a.tz) }
 // wrong future timestamp from stretching the time axes; 5 minutes tolerates
 // ordinary clock skew.
 func (f *fetcher) from(interval string) string {
-	return " FROM " + f.a.db + "." + f.a.table + " WHERE ts >= " + f.nowSQL() + " - INTERVAL " + interval +
+	return " FROM " + chclient.QuoteIdent(f.a.db) + "." + chclient.QuoteIdent(f.a.table) + " WHERE ts >= " + f.nowSQL() + " - INTERVAL " + interval +
 		" AND ts <= " + f.nowSQL() + " + INTERVAL 5 MINUTE" + f.filter
 }
 
@@ -322,8 +339,11 @@ func (f *fetcher) loadFilter() error {
 	if cond == "" {
 		return nil
 	}
-	// wide enough for the previous period and the weekday heatmap
-	secs := max(2*periods[f.s.view.period].Seconds, weekDays(f.s.view.period)*day)
+	// wide enough for the previous period and, when it is fetched, the weekday heatmap
+	secs := 2 * periods[f.s.view.period].Seconds
+	if f.s.weekAt.IsZero() {
+		secs = max(secs, weekDays(f.s.view.period)*day)
+	}
 	agents := " FROM (SELECT user_agent" + f.from(strconv.Itoa(secs)+" SECOND") + " GROUP BY user_agent) WHERE " + cond
 	hashes := []string{"0"} // an empty list is a syntax error
 	err := f.query("SELECT toString(cityHash64(user_agent)) AS h"+agents+" LIMIT "+strconv.Itoa(maxFilterAgents+1), func(r row) {
@@ -364,7 +384,7 @@ const networkSQL = `multiIf(
 const protocolSQL = "trimBoth(concat(protocol, ' ', scheme))"
 
 func (f *fetcher) groups(dst *[]groupRow, key string, limit int) error {
-	return f.query("SELECT "+key+` AS k, count() AS requests, uniqExact(client_ip) AS visitors, sum(bytes) AS total_bytes,
+	return f.query("SELECT "+key+` AS k, count() AS requests, uniq(client_ip) AS visitors, sum(bytes) AS total_bytes,
 		quantile(0.95)(request_time) AS p95, 100.0 * countIf(status >= 400 AND status < 500) / count() AS p4xx,
 		100.0 * countIf(status >= 500) / count() AS p5xx`+
 		f.period()+" GROUP BY k ORDER BY requests DESC, k LIMIT "+strconv.Itoa(limit), func(r row) {
@@ -390,8 +410,8 @@ func (f *fetcher) delivery() error {
 }
 
 var overviewSQL = `SELECT
-	count() AS requests, uniqExact(client_ip) AS visitors,
-	uniqExactIf(country, country != '') AS countries, sum(bytes) AS total_bytes,
+	count() AS requests, uniq(client_ip) AS visitors,
+	uniqIf(country, country != '') AS countries, sum(bytes) AS total_bytes,
 	quantile(0.95)(request_time) AS p95_rt,
 	countIf(status >= 500) AS e5xx, countIf(status >= 400 AND status < 500) AS e4xx,
 	countIf(status >= 200 AND status < 300) AS s2xx, countIf(status >= 300 AND status < 400) AS s3xx,
@@ -476,7 +496,7 @@ func (f *fetcher) timeline() error {
 	p := periods[f.s.view.period]
 	var got []bucket
 	err := f.query("SELECT "+f.timelineKey()+` AS b,
-		count() AS requests, uniqExact(client_ip) AS visitors, countIf(status >= 400) AS errors,
+		count() AS requests, uniq(client_ip) AS visitors, countIf(status >= 400) AS errors,
 		sum(bytes) AS total_bytes, sum(request_length) AS received, countIf(status IN (502, 503, 504)) AS gateway,
 		quantile(0.95)(request_time) AS p95, quantileIf(0.95)(upstream_time, upstream_time > 0) AS up95,
 		quantileIf(0.95)(upstream_connect, upstream_connect > 0) AS conn95`+
@@ -525,7 +545,7 @@ func (f *fetcher) dates() error {
 	got := map[string]dateRow{}
 	now := f.now / 1000
 	err := f.query("SELECT "+key+` AS b, toUnixTimestamp(max(ts)) AS last,
-		count() AS requests, uniqExact(client_ip) AS visitors,
+		count() AS requests, uniq(client_ip) AS visitors,
 		countIf(status >= 400 AND status < 500) AS e4xx, countIf(status >= 500) AS e5xx`+
 		f.period()+" GROUP BY b", func(r row) {
 		now = max(now, r.i("last")) // rows slightly ahead of the server clock
@@ -602,10 +622,12 @@ func (f *fetcher) latHeat() error {
 	return err
 }
 
-// weekDays is the range of the weekday x hour heatmap: at least a full week.
-func weekDays(period int) int { return max(7, periods[period].Seconds/day) }
+// weekDays is the range of the weekday x hour heatmap: whole weeks, so that
+// every weekday counts equally often.
+func weekDays(period int) int { return max(1, periods[period].Seconds/(7*day)) * 7 }
 
 func (f *fetcher) week() error {
+	f.s.weekAt = time.Now()
 	return f.query(fmt.Sprintf("SELECT toDayOfWeek(ts, 0, '%s') AS d, toHour(ts, '%s') AS h, count() AS c", f.tz(), f.tz())+
 		f.from(strconv.Itoa(weekDays(f.s.view.period))+" DAY")+" GROUP BY d, h", func(r row) {
 		if d, h := r.u("d"), r.u("h"); d >= 1 && d <= 7 && h < 24 {
@@ -623,7 +645,7 @@ func (f *fetcher) ips(dst *[]ipRow, errorsOnly bool, limit int) error {
 		cond = "status >= 400"
 	}
 	return f.query(fmt.Sprintf(`SELECT client_ip, any(country) AS cc, countIf(%[1]s) AS requests,
-		uniqExactIf(path, %[1]s) AS paths, avgIf(request_time, %[1]s) AS avg_rt, %[2]s`, cond, errPctSQL)+
+		uniqIf(path, %[1]s) AS paths, avgIf(request_time, %[1]s) AS avg_rt, %[2]s`, cond, errPctSQL)+
 		f.period()+fmt.Sprintf(" GROUP BY client_ip HAVING requests > 0 ORDER BY requests DESC, client_ip LIMIT %d", limit), func(r row) {
 		*dst = append(*dst, ipRow{IP: r["client_ip"], Country: r["cc"], Requests: r.u("requests"), Paths: r.u("paths"),
 			AvgRT: r.f("avg_rt"), ErrPct: r.f("err_pct")})
@@ -631,7 +653,7 @@ func (f *fetcher) ips(dst *[]ipRow, errorsOnly bool, limit int) error {
 }
 
 func (f *fetcher) countries() error {
-	return f.query(`SELECT country, count() AS requests, uniqExact(client_ip) AS visitors, sum(bytes) AS total_bytes,
+	return f.query(`SELECT country, count() AS requests, uniq(client_ip) AS visitors, sum(bytes) AS total_bytes,
 		quantile(0.95)(request_time) AS p95, `+errPctSQL+f.period()+
 		" GROUP BY country ORDER BY requests DESC, country LIMIT 15", func(r row) {
 		f.s.countries = append(f.s.countries, countryRow{Country: r["country"], Requests: r.u("requests"), Visitors: r.u("visitors"),
@@ -675,7 +697,7 @@ const scanMinPaths = 5
 
 func (f *fetcher) scanners() error {
 	return f.query(fmt.Sprintf(`SELECT client_ip, any(country) AS cc,
-		countIf(status >= 400 AND status < 500) AS requests, uniqExactIf(%s, status >= 400 AND status < 500) AS paths,
+		countIf(status >= 400 AND status < 500) AS requests, uniqIf(%s, status >= 400 AND status < 500) AS paths,
 		anyIf(path, status >= 400 AND status < 500) AS sample, %s`, pathSQL, errPctSQL)+
 		f.period()+fmt.Sprintf(" GROUP BY client_ip HAVING paths >= %d AND requests * 2 >= count() ORDER BY paths DESC, requests DESC LIMIT 10", scanMinPaths), func(r row) {
 		f.s.scanners = append(f.s.scanners, scanRow{IP: r["client_ip"], Country: r["cc"], Sample: r["sample"],

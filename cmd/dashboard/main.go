@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -51,10 +52,9 @@ func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) error {
 }
 
 type tty struct {
-	fd       uintptr
-	saved    termios
-	hasSaved bool
-	out      *os.File
+	fd    uintptr
+	saved termios
+	out   *os.File
 }
 
 func openTTY() (*tty, error) {
@@ -62,7 +62,6 @@ func openTTY() (*tty, error) {
 	if err := ioctl(t.fd, tiocgets, unsafe.Pointer(&t.saved)); err != nil {
 		return nil, fmt.Errorf("cannot read terminal attributes: %w (need a real TTY — run interactively)", err)
 	}
-	t.hasSaved = true
 	raw := t.saved
 	// Disable canonical mode, echo and signals — read keys byte by byte.
 	raw.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
@@ -76,9 +75,7 @@ func openTTY() (*tty, error) {
 }
 
 func (t *tty) restore() {
-	if t.hasSaved {
-		_ = ioctl(t.fd, tiocsets, unsafe.Pointer(&t.saved))
-	}
+	_ = ioctl(t.fd, tiocsets, unsafe.Pointer(&t.saved))
 }
 
 func (t *tty) size() (int, int) {
@@ -102,36 +99,38 @@ var periods = []struct {
 	Label   string
 	Query   string // ClickHouse INTERVAL expression
 	Seconds int
-	Bucket  int // timeline bucket seconds (~100-170 bars)
-	Row     int // date histogram row seconds; day means a calendar day
+	Bucket  int           // timeline bucket seconds (~100-170 bars)
+	Row     int           // date histogram row seconds; day means a calendar day
+	Every   time.Duration // automatic refresh at most this often; 0: every tick
 }{
-	{"15m", "15 MINUTE", 900, 10, 60},
-	{"1h", "1 HOUR", 3600, 30, 300},
-	{"6h", "6 HOUR", 6 * 3600, 180, 1800},
-	{"12h", "12 HOUR", 12 * 3600, 300, 3600},
-	{"24h", "1 DAY", 24 * 3600, 600, 3600},
-	{"7d", "7 DAY", 7 * day, 3600, day},
-	{"30d", "30 DAY", 30 * day, 6 * 3600, day},
+	{"15m", "15 MINUTE", 900, 10, 60, 0},
+	{"1h", "1 HOUR", 3600, 30, 300, 0},
+	{"6h", "6 HOUR", 6 * 3600, 180, 1800, 0},
+	{"12h", "12 HOUR", 12 * 3600, 300, 3600, 0},
+	{"24h", "1 DAY", 24 * 3600, 600, 3600, 0},
+	{"7d", "7 DAY", 7 * day, 3600, day, time.Minute},
+	{"30d", "30 DAY", 30 * day, 6 * 3600, day, 5 * time.Minute},
 }
 
 const defaultPeriod = 1 // 1h
 
 // app holds the whole dashboard state.
 type app struct {
-	mu       sync.Mutex
-	ch       *chclient.Client
-	db       string
-	table    string
-	tz       string // display timezone (ClickHouse tz name)
-	view     view   // selected; a.data.view is what the data shows
-	scroll   int    // first page line shown
-	viewH    int    // page lines visible in the last render
-	fetching bool
-	redraw   chan struct{}
-	paused   bool
-	lastErr  string
-	connOK   bool
-	updated  time.Time
+	mu      sync.Mutex
+	ch      *chclient.Client
+	db      string
+	table   string
+	tz      string             // display timezone (ClickHouse tz name)
+	view    view               // selected; a.data.view is what the data shows
+	scroll  int                // first page line shown
+	viewH   int                // page lines visible in the last render
+	cancel  context.CancelFunc // stops the running fetch; nil when there is none
+	started time.Time          // of the latest fetch
+	redraw  chan struct{}
+	paused  bool
+	lastErr string
+	connOK  bool
+	updated time.Time
 
 	data snapshot
 }
@@ -199,7 +198,7 @@ func main() {
 				return
 			}
 		case <-tick.C:
-			if !a.isPaused() {
+			if a.refreshDue() {
 				go a.refresh(cfg)
 			}
 			w, h := t.size()
@@ -219,12 +218,13 @@ func main() {
 func splitKeys(b []byte) (keys []string, rest []byte) {
 	for len(b) > 0 {
 		n := 1
-		if b[0] == 0x1b && len(b) > 1 {
-			n = 2
-			switch b[1] {
+		if b[0] == 0x1b {
+			if len(b) == 1 { // the Esc key, or a sequence of which the rest is still to come
+				return keys, []byte{0x1b}
+			}
+			switch b[1] { // anything else is a key pressed after Esc
 			case '[': // CSI: parameters, then a final byte in @..~
-				for n < len(b) && (b[n] < 0x40 || b[n] > 0x7e) {
-					n++
+				for n = 2; n < len(b) && (b[n] < 0x40 || b[n] > 0x7e); n++ {
 				}
 				n++
 			case 'O': // SS3: one more byte
@@ -244,8 +244,9 @@ func splitKeys(b []byte) (keys []string, rest []byte) {
 func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	old := a.view
 	switch {
-	case s == "q" || s == "Q" || s == "\x03" || s == "\x1b":
+	case s == "q" || s == "Q" || s == "\x03":
 		return true
 	case strings.HasPrefix(s, "\x1b[<"): // SGR mouse: button 64 wheel up, 65 wheel down
 		a.scroll += 3 * (strings.Count(s, "\x1b[<65;") - strings.Count(s, "\x1b[<64;"))
@@ -278,6 +279,9 @@ func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	case s == "p" || s == "P":
 		a.paused = !a.paused
 	}
+	if a.view != old && a.cancel != nil {
+		a.cancel() // its refresh starts over with the new view
+	}
 	select {
 	case force <- struct{}{}:
 	default:
@@ -285,10 +289,12 @@ func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	return false
 }
 
-func (a *app) isPaused() bool {
+// refreshDue reports whether a tick should refresh. Rounding absorbs the
+// ticker's jitter.
+func (a *app) refreshDue() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.paused
+	return !a.paused && (!a.connOK || time.Since(a.started).Round(time.Second) >= periods[a.view.period].Every)
 }
 
 // ----------------------------------------------------------------- config --
