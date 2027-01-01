@@ -2,7 +2,8 @@
 // ClickHouse table collected by cmd/collector.
 //
 // One continuous page of panels. Controls: ↑/↓ j/k wheel scroll · PgUp/PgDn
-// space page · g/G top/end · ←/→ 1-7 time range · f traffic · r refresh · p pause · q quit
+// space page · g/G top/end · ←/→ 1-7 time range · f traffic · / path · s status ·
+// r refresh · p pause · q quit
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 	_ "time/tzdata" // the runtime image has no zoneinfo; validates DASH_TZ
+	"unicode/utf8"
 	"unsafe"
 
 	"nginxloganalytics/internal/chclient"
@@ -125,6 +127,8 @@ type app struct {
 	table   string
 	tz      string             // display timezone (ClickHouse tz name)
 	view    view               // selected; a.data.view is what the data shows
+	prompt  string             // key that opened the filter prompt, "/" or "s"; "" when closed
+	draft   string             // text typed in the prompt
 	scroll  int                // first page line shown
 	viewH   int                // page lines visible in the last render
 	cancel  context.CancelFunc // stops the running fetch; nil when there is none
@@ -162,23 +166,20 @@ func main() {
 	resize := make(chan os.Signal, 1)
 	signal.Notify(resize, syscall.SIGWINCH)
 
-	keys := make(chan string, 64)
+	input := make(chan []byte)
 	go func() {
-		buf := make([]byte, 1024)
-		var rest []byte
+		defer close(input)
 		for {
+			buf := make([]byte, 1024)
 			n, err := os.Stdin.Read(buf)
 			if err != nil || n == 0 {
-				close(keys)
 				return
 			}
-			var ks []string
-			ks, rest = splitKeys(append(rest, buf[:n]...))
-			for _, k := range ks {
-				keys <- k
-			}
+			input <- buf[:n]
 		}
 	}()
+	keys := make(chan string, 64)
+	go readKeys(input, keys)
 
 	// initial fetch
 	go a.refresh(cfg)
@@ -209,6 +210,36 @@ func main() {
 			paint()
 		case <-resize:
 			paint()
+		}
+	}
+}
+
+// escWait is how long an Esc byte may be the start of a sequence; after that it
+// is the Esc key.
+const escWait = 50 * time.Millisecond
+
+// readKeys sends the keys in input to keys until input is closed.
+func readKeys(input <-chan []byte, keys chan<- string) {
+	defer close(keys)
+	var rest []byte
+	for {
+		var timeout <-chan time.Time
+		if string(rest) == "\x1b" {
+			timeout = time.After(escWait)
+		}
+		select {
+		case b, ok := <-input:
+			if !ok {
+				return
+			}
+			var ks []string
+			ks, rest = splitKeys(append(rest, b...))
+			for _, k := range ks {
+				keys <- k
+			}
+		case <-timeout:
+			keys <- "\x1b"
+			rest = nil
 		}
 	}
 }
@@ -247,10 +278,16 @@ func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	defer a.mu.Unlock()
 	old := a.view
 	switch {
+	case a.prompt != "" && s != "\x03" && !strings.HasPrefix(s, "\x1b[<"): // Ctrl-C and the wheel keep working
+		if a.editPrompt(s); a.view != old {
+			go a.refresh(cfg)
+		}
 	case s == "q" || s == "Q" || s == "\x03":
 		return true
 	case strings.HasPrefix(s, "\x1b[<"): // SGR mouse: button 64 wheel up, 65 wheel down
 		a.scroll += 3 * (strings.Count(s, "\x1b[<65;") - strings.Count(s, "\x1b[<64;"))
+	case s == "/" || s == "s" || s == "S":
+		a.prompt, a.draft = strings.ToLower(s), ""
 	case s == "j" || s == "\x1b[B" || s == "\x1bOB":
 		a.scroll++
 	case s == "k" || s == "\x1b[A" || s == "\x1bOA":
@@ -288,6 +325,28 @@ func (a *app) handleKey(s string, cfg dashConfig, force chan struct{}) bool {
 	default:
 	}
 	return false
+}
+
+// editPrompt processes a key typed in the filter prompt. Enter applies the
+// draft, so an empty one removes the filter.
+func (a *app) editPrompt(s string) {
+	switch {
+	case s == "\r" || s == "\n":
+		if a.prompt == "/" {
+			a.view.path = a.draft
+		} else {
+			a.view.status = a.draft
+		}
+		a.prompt = ""
+	case s == "\x1b":
+		a.prompt = ""
+	case s == "\x7f" || s == "\b":
+		_, n := utf8.DecodeLastRuneInString(a.draft)
+		a.draft = a.draft[:len(a.draft)-n]
+	case len(s) != 1 || s[0] < ' ': // arrows and other control keys
+	case a.prompt == "/" || s[0] >= '0' && s[0] <= '9' && len(a.draft) < 3:
+		a.draft += s
+	}
 }
 
 // refreshDue reports whether a tick should refresh. Rounding absorbs the

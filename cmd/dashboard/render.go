@@ -245,6 +245,16 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 			"   " + st + cGray + "  updated " + updated + cReset + pausedTag,
 		picker.String(),
 	}
+	if a.view.path != "" || a.view.status != "" {
+		filters := cGray + " Filter" + cReset
+		if a.view.status != "" {
+			filters += cGray + "  status " + cReset + cBold + a.view.statusLabel() + cReset
+		}
+		if a.view.path != "" {
+			filters += cGray + "  path contains " + cReset + cBold + esc(a.view.path) + cReset
+		}
+		head = append(head, filters)
+	}
 	if a.lastErr != "" {
 		head = append(head, cCrit+" error: "+cReset+esc(a.lastErr))
 	}
@@ -256,6 +266,18 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 	end := min(a.scroll+a.viewH, len(page))
 	pos := fmt.Sprintf(" %d-%d of %d ", a.scroll+1, end, len(page))
 
+	keys := cGray + " [↑↓ jk] scroll  [←→ 1-7] range  [f] traffic  [/] path  [s] status  [q] quit  [r] refresh  [p] pause  [PgUp/PgDn] page  [g/G] ends" + cReset
+	if a.prompt != "" {
+		label, hint := " Path contains: ", ""
+		if a.prompt == "s" {
+			label, hint = " Status: ", "504, or 5 for all 5xx  "
+		}
+		draft := []rune(esc(a.draft))
+		draft = draft[max(len(draft)-max(w-len(label)-1, 0), 0):] // keep the end in view
+		keys = cBold + label + cReset + string(draft) + cReverse + " " + cReset +
+			cGray + "  " + hint + "[Enter] apply, empty removes the filter  [Esc] cancel" + cReset
+	}
+
 	lines := append(head, cGray+strings.Repeat("─", w)+cReset)
 	lines = append(lines, page[a.scroll:end]...)
 	for len(lines) < h-2 {
@@ -263,7 +285,7 @@ func (a *app) render(w, h int, cfg dashConfig) string {
 	}
 	lines = append(lines,
 		cGray+strings.Repeat("─", max(w-len(pos)-2, 0))+pos+"──"+cReset,
-		cGray+" [↑↓ jk] scroll  [←→ 1-7] time range  [f] traffic  [q] quit  [r] refresh  [p] pause  [PgUp/PgDn] page  [g/G] ends"+cReset)
+		keys)
 
 	var b strings.Builder
 	for i, l := range lines {

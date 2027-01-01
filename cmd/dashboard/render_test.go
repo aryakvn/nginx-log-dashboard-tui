@@ -249,6 +249,59 @@ func TestTrafficKeyCyclesFilter(t *testing.T) {
 	}
 }
 
+func TestFilterPrompt(t *testing.T) {
+	a := &app{cancel: func() {}, tz: "UTC"}
+	for _, tc := range []struct {
+		keys         string // one byte each
+		path, status string
+	}{
+		{"/Apq\x7fi/é\x7f\r", "Api/", ""}, // letters are text, not commands
+		{"s504\r", "Api/", "504"},
+		{"s404\x1b", "Api/", "504"}, // cancelled
+		{"s5xx\r", "Api/", "5"},
+		{"s50412\r", "Api/", "504"},
+		{"/\x7f\r", "", "504"}, // empty removes
+		{"s\r", "", ""},
+	} {
+		for i := range len(tc.keys) {
+			if a.handleKey(tc.keys[i:i+1], dashConfig{}, make(chan struct{}, 1)) {
+				t.Fatalf("%q quit", tc.keys)
+			}
+		}
+		if a.view != (view{path: tc.path, status: tc.status}) || a.prompt != "" {
+			t.Errorf("%q: view %+v, prompt %q", tc.keys, a.view, a.prompt)
+		}
+	}
+	a.handleKey("/", dashConfig{}, make(chan struct{}, 1))
+	a.draft, a.view.path, a.view.status = strings.Repeat("x", 300)+"end", "a\x1b[2Jb", "5"
+	lines := strings.Split(a.render(40, 12, dashConfig{}), "\r\n")
+	if out := strings.Join(lines, "\n"); len(lines) != 12 || !strings.Contains(lines[11], "xend") ||
+		!strings.Contains(out, "5xx") || !strings.Contains(out, "a[2Jb") {
+		t.Errorf("screen: %q", lines)
+	}
+	if !a.handleKey("\x03", dashConfig{}, make(chan struct{}, 1)) {
+		t.Error("Ctrl-C must quit from the prompt")
+	}
+}
+
+func TestReadKeysSendsLoneEsc(t *testing.T) {
+	input, keys := make(chan []byte), make(chan string, 8)
+	go readKeys(input, keys)
+	input <- []byte("\x1b")
+	if k := <-keys; k != "\x1b" {
+		t.Errorf("got %q", k)
+	}
+	input <- []byte("\x1b[")
+	input <- []byte("B")
+	if k := <-keys; k != "\x1b[B" {
+		t.Errorf("got %q", k)
+	}
+	close(input)
+	if _, ok := <-keys; ok {
+		t.Error("keys not closed")
+	}
+}
+
 func TestTruncateANSIClosesColor(t *testing.T) {
 	if got := truncateANSI(cCrit+"abcdef"+cReset, 3); got != cCrit+"abc"+cReset {
 		t.Fatalf("got %q", got)
@@ -373,12 +426,14 @@ func TestWeekIsReused(t *testing.T) {
 		view           view
 		weeks, filters int32
 	}{
-		{view{0, 0}, 1, 0},
-		{view{0, 0}, 1, 0},
-		{view{1, 0}, 1, 0}, // same days, same filter
-		{view{1, 1}, 2, 1},
-		{view{1, 1}, 2, 1},
-		{view{6, 1}, 3, 1}, // 28 days; its filter covers 60
+		{view{period: 0, traffic: 0}, 1, 0},
+		{view{period: 0, traffic: 0}, 1, 0},
+		{view{period: 1, traffic: 0}, 1, 0}, // same days, same filter
+		{view{period: 1, traffic: 1}, 2, 1},
+		{view{period: 1, traffic: 1}, 2, 1},
+		{view{period: 6, traffic: 1}, 3, 1}, // 28 days; its filter covers 60
+		{view{period: 6, traffic: 1, status: "5"}, 4, 1},
+		{view{period: 6, traffic: 1, status: "5", path: "a"}, 5, 1},
 	} {
 		a.view = tc.view
 		a.refresh(dashConfig{})
@@ -437,7 +492,10 @@ func TestAllPanelsOnClickHouse(t *testing.T) {
 			t.Run(strings.ReplaceAll(tz, "/", "-")+" "+periods[p].Label+" "+traffics[tr].Label, func(t *testing.T) {
 				t.Parallel()
 				a := &app{ch: ch, db: "nginx", table: "logs", tz: tz}
-				s := &snapshot{view: view{p, tr}}
+				s := &snapshot{view: view{period: p, traffic: tr}}
+				if i == 2 {
+					s.view.path, s.view.status = "/", "2"
+				}
 				start := time.Now()
 				if err := a.fetchAll(context.Background(), s); err != nil {
 					t.Fatal(err)
@@ -461,10 +519,39 @@ func TestAllPanelsOnClickHouse(t *testing.T) {
 					len(s.protocols) == 0 || len(s.talkers) == 0 || s.peakOut == 0 || s.peakIn == 0 || s.storeDelay == 0) {
 					t.Errorf("empty network panel: %+v", s)
 				}
+				if s.view.status == "2" && s.overview.Status2xx != s.overview.Requests {
+					t.Errorf("status filter: %d of %d requests are 2xx", s.overview.Status2xx, s.overview.Requests)
+				}
 				if (tr == 1 && s.overview.autoPct() > 1) || (tr == 2 && s.overview.Human > 0) {
 					t.Errorf("filter %s: %d of %d requests are human", traffics[tr].Label, s.overview.Human, s.overview.Requests)
 				}
 			})
+		}
+	}
+}
+
+func TestFiltersOnClickHouse(t *testing.T) {
+	ch := testClickHouse(t)
+	for _, tc := range []struct {
+		path, status string
+		want         string
+	}{
+		{"", "", "1"},
+		{"api/V1", "504", "1"}, // the row is /API/v1/it's_100%?q=secret 504
+		{"", "5", "1"},
+		{"", "50", "1"},
+		{"", "4", "0"},
+		{"", "500", "0"},
+		{"it's_", "", "1"},
+		{"100%", "", "1"},
+		{"v1_it", "", "0"}, // no wildcards
+		{`\`, "", "0"},
+		{"secret", "", "0"}, // query string
+	} {
+		rows, err := ch.QueryRows(context.Background(), `SELECT count() AS c FROM (SELECT '/API/v1/it\'s_100%?q=secret' AS path, 504 AS status) WHERE 1`+
+			view{path: tc.path, status: tc.status}.cond())
+		if err != nil || len(rows) != 1 || rows[0]["c"] != tc.want {
+			t.Errorf("%+v: %v, %v", tc, rows, err)
 		}
 	}
 }

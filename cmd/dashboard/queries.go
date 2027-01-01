@@ -111,7 +111,30 @@ type kvRow struct {
 // view is what the user selected; every panel is fetched for the same one.
 type view struct {
 	period  int
-	traffic int // index into traffics
+	traffic int    // index into traffics
+	path    string // text the path must contain, in any case; "" is no filter
+	status  string // leading digits of the status: "504", or "5" for all 5xx
+}
+
+// cond is the SQL condition of the path and status filters.
+func (v view) cond() string {
+	var sql string
+	if v.path != "" {
+		sql += " AND positionCaseInsensitive(" + pathSQL + ", '" + sqlString.Replace(v.path) + "') > 0"
+	}
+	if n, err := strconv.Atoi(v.status); err == nil {
+		lo, hi := n, n+1
+		for range 3 - len(v.status) {
+			lo, hi = lo*10, hi*10
+		}
+		sql += fmt.Sprintf(" AND status BETWEEN %d AND %d", lo, hi-1)
+	}
+	return sql
+}
+
+// statusLabel is the status filter as shown: "504", "5xx".
+func (v view) statusLabel() string {
+	return v.status + strings.Repeat("x", max(3-len(v.status), 0))
 }
 
 // Cond is a condition on user_agent; "" is no filter.
@@ -182,7 +205,9 @@ func (a *app) refresh(cfg dashConfig) {
 	defer cancel()
 	a.cancel, a.started = cancel, time.Now()
 	s := &snapshot{view: v}
-	if old := &a.data; old.view.traffic == v.traffic && weekDays(old.view.period) == weekDays(v.period) && time.Since(old.weekAt) < weekReuse {
+	sameFilters := a.data.view
+	sameFilters.period = v.period
+	if old := &a.data; sameFilters == v && weekDays(old.view.period) == weekDays(v.period) && time.Since(old.weekAt) < weekReuse {
 		s.week, s.weekAt = old.week, old.weekAt
 	}
 	a.mu.Unlock()
@@ -302,7 +327,7 @@ type fetcher struct {
 	loc *time.Location
 
 	now    int64  // server time in ms, one for all queries so that the panels add up
-	filter string // SQL condition of the traffic filter, see loadFilter
+	filter string // SQL condition of all filters, see loadFilter
 
 	// requests by humans, merged into the snapshot when all queries are done
 	human, prevHuman uint64
@@ -331,10 +356,12 @@ func (f *fetcher) nowSQL() string { return fmt.Sprintf("fromUnixTimestamp64Milli
 // max_query_size of 256 KiB (a hash takes up to 21 bytes).
 const maxFilterAgents = 5000
 
-// loadFilter turns the traffic filter into a list of user-agent hashes, so the
+// loadFilter sets the path and status conditions, which also narrow its own
+// query, and turns the traffic filter into a list of user-agent hashes, so the
 // agents are classified once per refresh and not again in every query. With
 // very many distinct agents each query falls back to a subquery.
 func (f *fetcher) loadFilter() error {
+	f.filter = f.s.view.cond()
 	cond := traffics[f.s.view.traffic].Cond
 	if cond == "" {
 		return nil
@@ -350,9 +377,9 @@ func (f *fetcher) loadFilter() error {
 		hashes = append(hashes, r["h"])
 	})
 	if len(hashes) <= maxFilterAgents+1 {
-		f.filter = " AND cityHash64(user_agent) IN (" + strings.Join(hashes, ",") + ")"
+		f.filter += " AND cityHash64(user_agent) IN (" + strings.Join(hashes, ",") + ")"
 	} else {
-		f.filter = " AND user_agent IN (SELECT user_agent" + agents + ")"
+		f.filter += " AND user_agent IN (SELECT user_agent" + agents + ")"
 	}
 	return err
 }

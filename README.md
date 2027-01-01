@@ -237,7 +237,16 @@ docker compose --profile udp run --rm dashboard
 | **Errors** | status classes and codes, top error paths and clients, and likely scanners (mostly 4xx, on many different paths) |
 | **Load** | average rate, busiest minutes |
 
-Press `f` to limit the whole page to humans or to automated traffic.
+Filters apply to the whole page, every chart and histogram included, and combine:
+
+- `f` limits it to humans or to automated traffic.
+- `/` asks for text the URL path must contain. Upper and lower case are the same, `%` and
+  `_` have no special meaning, and the query string is not searched.
+- `s` asks for a status code: `504` for that code, `50` for 500–509, `5` or `5xx` for all 5xx.
+
+`Enter` applies what you typed, `Esc` cancels. To remove a filter, open its prompt and press
+`Enter` with nothing typed. Active filters are shown below the time range. With a status
+filter, rates only describe the matching requests: on `504` the error rate is always 100%.
 
 **Device detection** reads the stored `User-Agent` at query time, so it also covers
 rows collected before you upgraded. It is a best guess: user agents can be faked,
@@ -251,6 +260,8 @@ apps using a plain HTTP library count as automated.
 | `g` `G` | top / end |
 | `←` `→` / `1`–`7` | time range: 15m, 1h (default), 6h, 12h, 24h, 7d, 30d |
 | `f` | traffic: all, humans, automated |
+| `/` | filter by text in the URL path |
+| `s` | filter by status code |
 | `r` | refresh now |
 | `p` | pause auto-refresh |
 | `q` | quit |
@@ -278,7 +289,7 @@ sampling noise. A surge in requests with the usual error rate won't trigger
 an alert. The panel shows how many intervals were flagged and compares the
 latest unusual rates with their baselines.
 
-Both follow the `f` traffic filter, and anomaly times are in `DASH_TZ`.
+Both follow the filters, and anomaly times are in `DASH_TZ`.
 
 ## Configuration
 
